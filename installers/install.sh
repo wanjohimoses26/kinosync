@@ -74,6 +74,15 @@ echo ""
 
 # Launch immediately if attached to a desktop session and not in CI
 if [[ -z "${KINOSYNC_NO_LAUNCH:-}" ]] && { [[ -n "${WAYLAND_DISPLAY:-}" ]] || [[ -n "${DISPLAY:-}" ]] || [[ "${OS}" == "Darwin" ]]; }; then
-  nohup "${INSTALL_DIR}/kinosync" >/dev/null 2>&1 &
-  echo "Launching KinoSync Control Center..."
+  mkdir -p "${INSTALL_DIR}/logs"
+  LOG_FILE="${INSTALL_DIR}/logs/launch.log"
+  nohup "${INSTALL_DIR}/kinosync" >"${LOG_FILE}" 2>&1 &
+  LAUNCH_PID=$!
+  echo "Launching KinoSync Control Center (PID ${LAUNCH_PID})..."
+  sleep 1.5
+  if ! kill -0 "${LAUNCH_PID}" 2>/dev/null; then
+    echo "Notice: Background launch exited early. Log (${LOG_FILE}):" >&2
+    cat "${LOG_FILE}" >&2 || true
+    echo "Try running in terminal: kinosync --cli" >&2
+  fi
 fi

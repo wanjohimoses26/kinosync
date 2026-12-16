@@ -93,6 +93,25 @@ fn has_graphical_display() -> bool {
 }
 
 fn main() {
+    // Log any unexpected panic to ~/.kinosync/logs/kinosync.log instead of silently dying
+    std::panic::set_hook(Box::new(|info| {
+        let msg = format!(
+            "[{}] PANIC: {}\n",
+            chrono::Utc::now().to_rfc3339(),
+            info
+        );
+        eprintln!("{msg}");
+        let log_path = crate::config::logs_dir().join("kinosync.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            use std::io::Write;
+            let _ = f.write_all(msg.as_bytes());
+        }
+    }));
+
     let args = Args::parse();
 
     if args.self_test {
@@ -331,9 +350,21 @@ fn main() {
 
     let use_gui = !args.cli && has_graphical_display();
     if use_gui {
-        if let Err(e) = gui::app::launch_gui(state.clone(), cfg.clone()) {
-            eprintln!("{e} — falling back cleanly to interactive CLI mode.");
-            rt.block_on(cli::run_interactive_cli(state.clone(), cfg.share_mode));
+        let gui_state = state.clone();
+        let gui_cfg = cfg.clone();
+        let gui_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            gui::app::launch_gui(gui_state, gui_cfg)
+        }));
+        match gui_outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                eprintln!("Desktop GUI unavailable ({e}) — keeping server alive in CLI/Browser mode.");
+                rt.block_on(cli::run_interactive_cli(state.clone(), cfg.share_mode));
+            }
+            Err(_) => {
+                eprintln!("Desktop GUI encountered a graphics driver issue — server stays alive at http://127.0.0.1:{bound_port} (see ~/.kinosync/logs/kinosync.log).");
+                rt.block_on(cli::run_interactive_cli(state.clone(), cfg.share_mode));
+            }
         }
     } else {
         rt.block_on(cli::run_interactive_cli(state.clone(), cfg.share_mode));

@@ -5,6 +5,13 @@ A line `min_version: X.Y.Z` or `critical: true` inside a release's notes makes t
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-16
+
+### Fixed
+- Fixed `SIGABRT` crash on Arch Linux and diverse Wayland/X11 GPU drivers by switching the native Desktop GUI renderer from `wgpu` (Vulkan/GPU) to pure 2D `tiny-skia` (eliminating Vulkan driver panics, cutting binary size and memory footprint).
+- Removed `panic = "abort"` and wrapped GUI initialization in `catch_unwind` with automatic logging to `~/.kinosync/logs/kinosync.log` and seamless fallback to live CLI/Browser mode so `localhost:4280` never goes unreachable if a desktop compositor rejects window creation.
+- Improved `install.sh` launch verification to log startup output to `~/.kinosync/logs/launch.log` instead of discarding errors to `/dev/null`, and switched Linux CI builds to `ubuntu-22.04` for broad glibc compatibility across Debian, Ubuntu, Fedora, and Arch.
+
 ## [1.0.0] - 2026-12-15
 
 ### Added
