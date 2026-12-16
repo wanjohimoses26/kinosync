@@ -5,6 +5,14 @@ A line `min_version: X.Y.Z` or `critical: true` inside a release's notes makes t
 
 ## [Unreleased]
 
+## [1.0.3] - 2026-12-16
+
+### Fixed & Simplified
+- **Zero Chromium Extension Errors (`ublock-origin` Manifest V2):** KinoSync now launches Chromium app windows and the Virtual Browser with `--disable-extensions` and an isolated clean profile so broken system Manifest V2 extensions never pop up errors.
+- **Triple-Redundant Free Internet Tunnel (Cloudflare + `localhost.run` + `serveo.net`):** Automatically starts Cloudflare Quick Tunnels first (with 5-second delayed DNS verification so `1.1.1.1` never caches a premature `NXDOMAIN`), and seamlessly fails over in ~2.5 seconds to free zero-account HTTPS tunnels (`localhost.run` / `serveo.net`) whenever Cloudflare returns `429` rate limits or fails DNS propagation.
+- **1-Click "Enable & Publish" Always Works Locally & Online:** Clicking **Enable & Publish** now automatically turns on the free Internet tunnel if it wasn't running yet, waits for the live HTTPS URL, and publishes BOTH the Internet link and Same Wi-Fi link across `broker.emqx.io`, `broker.hivemq.com`, and `ntfy.sh` in parallel—never leaving users stuck in Offline mode.
+- **Zero Technical Clutter for Everyday Users:** Removed intimidating URL, Public IP, Custom Relay, and Named Tunnel Token inputs from both the Desktop Control Center and Web Invite modal. Temporary `--offline` / `--port` CLI flags no longer overwrite `~/.kinosync/config.json`.
+
 ## [1.0.2] - 2026-12-16
 
 ### Improved & Fixed

@@ -19,7 +19,7 @@ use crate::server::sync_engine::{
     RoomRole, WhiteboardStroke,
 };
 use crate::server::virtual_browser::{VBrowserInput, VirtualBrowserSession};
-use crate::tunnel::TunnelSupervisor;
+use crate::tunnel::{TunnelStatus, TunnelSupervisor};
 use crate::updater;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Multipart, Path, Query, State};
@@ -513,11 +513,6 @@ async fn api_rendezvous_configure(
 
     let slug = state.hub.default_slug.read().await.clone();
     let lan_url = format!("http://{}:{}/r/{}", discover_lan_ip(), state.port, slug);
-    let base_url = if !custom_pub.is_empty() {
-        Some(custom_pub)
-    } else {
-        state.tunnel.current_url()
-    };
 
     if !req.enabled {
         return Json(json!({
@@ -535,6 +530,33 @@ async fn api_rendezvous_configure(
             }
         }))
         .into_response();
+    }
+
+    // Automatically start the free Internet tunnel if it isn't already running (so users NEVER get stuck offline!)
+    let mut base_url = if !custom_pub.is_empty() {
+        Some(custom_pub)
+    } else {
+        state.tunnel.current_url()
+    };
+
+    if base_url.is_none() {
+        let cur_status = state.tunnel.current_status();
+        if matches!(
+            cur_status,
+            TunnelStatus::Stopped | TunnelStatus::OfflineOnly | TunnelStatus::Error { .. }
+        ) {
+            let (tok, nurl) = {
+                let mut cfg = state.config.write().await;
+                cfg.share_mode = ShareMode::Internet;
+                let _ = cfg.save();
+                (cfg.named_tunnel_token.clone(), cfg.named_tunnel_url.clone())
+            };
+            state.tunnel.start(ShareMode::Internet, tok, nurl).await;
+        }
+        base_url = state
+            .tunnel
+            .wait_for_ready_url(std::time::Duration::from_secs(18))
+            .await;
     }
 
     if let Some(base) = base_url {
@@ -562,24 +584,17 @@ async fn api_rendezvous_configure(
         return Json(json!({ "ok": st.state == "published", "status": st })).into_response();
     }
 
-    // Tunnel is still connecting or offline — give clear, immediate feedback instead of silent no-op!
-    let share_mode = state.config.read().await.share_mode;
-    let msg = if share_mode == ShareMode::Offline {
-        "Saved! You're in Same Wi-Fi mode right now — publishing your Wi-Fi link or switch to Internet mode to share online.".to_string()
-    } else {
-        "Saved! Your Internet link is still starting up — your Party Code will publish automatically in a few seconds once ready.".to_string()
-    };
-
+    // Fallback if tunnel is still warming up or user has no internet access at all
     Json(json!({
         "ok": true,
         "pending": true,
         "status": {
             "enabled": true,
             "party_name": req.party_name.trim(),
-            "relay_used": "Waiting for Internet link",
+            "relay_used": "Connecting",
             "active_relays": [],
             "state": "pending",
-            "message": msg,
+            "message": "Saved! Your Internet link is still connecting — it will publish automatically as soon as it's ready. Meanwhile, your Same Wi-Fi link above works right now.",
             "last_published_url": null,
             "last_published_at": null,
             "retry_after_sec": 0

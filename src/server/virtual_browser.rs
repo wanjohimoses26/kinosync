@@ -119,6 +119,8 @@ impl VirtualBrowserSession {
             .kill_on_drop(true)
             .args([
                 "--headless=new",
+                "--disable-extensions",
+                "--disable-component-extensions-with-background-pages",
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-gpu-sandbox",

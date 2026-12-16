@@ -103,9 +103,7 @@ export const InviteModal: React.FC<{
   const [copied, setCopied] = useState<'url' | 'msg' | null>(null);
   const [partyName, setPartyName] = useState('');
   const [partyPass, setPartyPass] = useState('');
-  const [relayUrl, setRelayUrl] = useState('https://ntfy.sh');
-  const [backupRelay, setBackupRelay] = useState('');
-  const [customPublicUrl, setCustomPublicUrl] = useState('');
+  const [liveTunnelUrl, setLiveTunnelUrl] = useState<string | null>(tunnelUrl || status?.tunnel_url || null);
   const [beaconMsg, setBeaconMsg] = useState('');
   const [beaconState, setBeaconState] = useState<'idle' | 'pending' | 'published' | 'rate_limited' | 'error'>('idle');
   const [savingBeacon, setSavingBeacon] = useState(false);
@@ -113,23 +111,42 @@ export const InviteModal: React.FC<{
   const [rotating, setRotating] = useState(false);
 
   React.useEffect(() => {
+    if (tunnelUrl) setLiveTunnelUrl(tunnelUrl);
+  }, [tunnelUrl]);
+
+  React.useEffect(() => {
     if (!status?.is_host_machine) return;
+    let alive = true;
+    const pollStatus = () => {
+      fetch('/api/status')
+        .then((r) => r.json())
+        .then((d) => {
+          if (!alive) return;
+          if (d.tunnel_url) setLiveTunnelUrl(d.tunnel_url);
+        })
+        .catch(() => {});
+    };
     fetch('/api/rendezvous/status')
       .then((r) => r.json())
       .then((d) => {
+        if (!alive) return;
         if (d.party_name) setPartyName(d.party_name);
-        if (d.relay_url) setRelayUrl(d.relay_url);
-        if (d.backup_relay_url) setBackupRelay(d.backup_relay_url);
-        if (d.custom_public_url) setCustomPublicUrl(d.custom_public_url);
         if (d.status?.message) setBeaconMsg(d.status.message);
         if (d.status?.state) setBeaconState(d.status.state);
       })
       .catch(() => {});
+    pollStatus();
+    const timer = window.setInterval(pollStatus, 2500);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
   }, [status?.is_host_machine]);
 
-  const effectiveBase = customPublicUrl || tunnelUrl || status?.tunnel_url || status?.lan_url || window.location.origin;
+  const effectiveBase = liveTunnelUrl || status?.tunnel_url || status?.lan_url || window.location.origin;
   const inviteUrl = `${effectiveBase.replace(/\/$/, '')}/r/${room.slug}`;
   const lanInviteUrl = status?.lan_url ? `${status.lan_url.replace(/\/$/, '')}/r/${room.slug}` : null;
+  const hasInternetLink = Boolean(liveTunnelUrl || status?.tunnel_url);
 
   const copyText = (txt: string, kind: 'url' | 'msg') => {
     navigator.clipboard.writeText(txt).catch(() => {});
@@ -145,7 +162,11 @@ export const InviteModal: React.FC<{
     }
     setSavingBeacon(true);
     setJustPublished(false);
-    setBeaconMsg(enabled ? 'Saving & publishing your Easy Party Code…' : 'Turning off Easy Party Code…');
+    setBeaconMsg(
+      enabled
+        ? 'Connecting your free Internet link & publishing your Easy Party Code (usually 3–10 seconds)…'
+        : 'Turning off Easy Party Code…'
+    );
     try {
       const res = await fetch('/api/rendezvous/configure', {
         method: 'POST',
@@ -154,9 +175,6 @@ export const InviteModal: React.FC<{
           party_name: partyName,
           passphrase: partyPass,
           enabled,
-          relay_url: relayUrl,
-          backup_relay_url: backupRelay,
-          custom_public_url: customPublicUrl,
         }),
       });
       const d = await res.json();
@@ -165,6 +183,13 @@ export const InviteModal: React.FC<{
         setBeaconMsg(d.error || 'Only the host computer can change Party Code settings.');
         return;
       }
+      // Refresh live tunnel URL immediately in case Enable & Publish just brought it online
+      fetch('/api/status')
+        .then((r) => r.json())
+        .then((st) => {
+          if (st.tunnel_url) setLiveTunnelUrl(st.tunnel_url);
+        })
+        .catch(() => {});
       if (d.status) {
         setBeaconState(d.status.state || 'idle');
         setBeaconMsg(d.status.message || 'Saved!');
@@ -205,11 +230,9 @@ export const InviteModal: React.FC<{
           />
           <div style={{ flex: 1, minWidth: 220, display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-              {customPublicUrl
-                ? 'Direct Custom / Public IP Link:'
-                : tunnelUrl || status?.tunnel_url
-                  ? 'Active Cloudflare Internet Link (works anywhere):'
-                  : 'Same Wi-Fi / LAN Link:'}
+              {hasInternetLink
+                ? 'Free Internet Link (works anywhere — Same Wi-Fi works too):'
+                : 'Same Wi-Fi Link (starting your free Internet link automatically…):'}
             </div>
             <input className="input mono" readOnly value={inviteUrl} onFocus={(e) => e.currentTarget.select()} />
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -240,12 +263,12 @@ export const InviteModal: React.FC<{
           </div>
         </div>
 
-        {/* Easy Party Code (Friendly Plain English + Instant Feedback!) */}
+        {/* Easy Party Code (Zero Technical Fields — Just 2 Boxes + 1 Button!) */}
         {status?.is_host_machine && (
           <div className="card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <div style={{ fontWeight: 600, fontSize: 13.5 }}>
-                Easy Party Code (Skip Pasting Links)
+                Easy Party Code (No Links Needed)
               </div>
               <span
                 className={`pill ${
@@ -262,7 +285,7 @@ export const InviteModal: React.FC<{
                 {beaconState === 'published'
                   ? 'Live ✓'
                   : beaconState === 'pending'
-                    ? 'Saved • Waiting for Link'
+                    ? 'Connecting…'
                     : beaconState === 'rate_limited'
                       ? 'Use Copy Link'
                       : beaconState === 'error'
@@ -271,7 +294,7 @@ export const InviteModal: React.FC<{
               </span>
             </div>
             <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-              Pick a <strong>Party Name + Passphrase</strong> once. Your partner just types those two words under <em>Join a Friend&apos;s Party</em>—your link updates privately in the background.
+              Pick a <strong>Party Name + Passphrase</strong> once. Your friend just clicks <em>Join a Friend&apos;s Party</em> and types those two words—works over the Internet and Same Wi-Fi automatically.
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
               <input
@@ -288,30 +311,6 @@ export const InviteModal: React.FC<{
                 onChange={(e) => setPartyPass(e.target.value)}
               />
             </div>
-            <details style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-              <summary style={{ cursor: 'pointer' }}>Advanced Network Options</summary>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginTop: 8 }}>
-                <input
-                  className="input"
-                  placeholder="Custom relay URL (optional)"
-                  value={relayUrl}
-                  onChange={(e) => setRelayUrl(e.target.value)}
-                />
-                <input
-                  className="input"
-                  placeholder="Backup relay URL (optional)"
-                  value={backupRelay}
-                  onChange={(e) => setBackupRelay(e.target.value)}
-                />
-              </div>
-              <input
-                className="input"
-                style={{ marginTop: 8 }}
-                placeholder="Optional Direct Public IP / Domain (e.g. http://203.0.113.5:4280)"
-                value={customPublicUrl}
-                onChange={(e) => setCustomPublicUrl(e.target.value)}
-              />
-            </details>
             {beaconMsg && (
               <div
                 style={{
@@ -342,10 +341,10 @@ export const InviteModal: React.FC<{
                 onClick={() => void saveAutoLinkBeacon(true)}
               >
                 {savingBeacon ? (
-                  'Publishing…'
+                  'Connecting & Publishing…'
                 ) : justPublished ? (
                   <>
-                    <Check size={13} /> Saved &amp; Published!
+                    <Check size={13} /> Live &amp; Published!
                   </>
                 ) : (
                   'Enable & Publish'

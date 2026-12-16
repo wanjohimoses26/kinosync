@@ -1,18 +1,27 @@
+use crate::config::data_dir;
 use crate::server::virtual_browser::VirtualBrowserSession;
 use std::process::{Command, Stdio};
 
 /// Opens the KinoSync Screening Room in a sleek chromeless standalone desktop app window
-/// (no URL bar, no browser tabs) when Chromium/Chrome/Brave/Edge is installed,
-/// falling back cleanly to the user's default system browser otherwise.
+/// (no URL bar, no browser tabs, and zero system/broken extension popups) when
+/// Chromium/Chrome/Brave/Edge is installed, falling back cleanly to the default system browser.
 pub fn open_screening_room_window(url: &str) {
     if let Some(browser) = VirtualBrowserSession::find_browser_binary() {
+        let profile_dir = data_dir().join("app-window-profile");
+        let _ = std::fs::create_dir_all(&profile_dir);
+
         let mut cmd = Command::new(&browser);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .arg(format!("--app={url}"))
             .arg("--class=KinoSyncRoom")
-            .arg("--window-size=1360,820");
+            .arg("--window-size=1360,820")
+            .arg("--disable-extensions")
+            .arg("--disable-component-extensions-with-background-pages")
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg(format!("--user-data-dir={}", profile_dir.display()));
 
         #[cfg(target_os = "linux")]
         {

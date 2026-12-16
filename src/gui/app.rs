@@ -267,16 +267,40 @@ impl KinoSyncGui {
                 }
                 self.refresh_qr_if_needed();
             }
-            Message::SwitchTab(t) => self.tab = t,
+            Message::SwitchTab(t) => {
+                self.tab = t;
+                if t == GuiTab::Host
+                    && matches!(
+                        self.tunnel_status,
+                        TunnelStatus::Stopped | TunnelStatus::OfflineOnly | TunnelStatus::Error { .. }
+                    )
+                {
+                    self.share_mode = ShareMode::Internet;
+                    let st = self.state.clone();
+                    let tok = self.named_token.clone();
+                    let url = self.named_url.clone();
+                    return Task::perform(
+                        async move {
+                            {
+                                let mut cfg = st.config.write().await;
+                                cfg.share_mode = ShareMode::Internet;
+                                let _ = cfg.save();
+                            }
+                            st.tunnel.start(ShareMode::Internet, tok, url).await;
+                        },
+                        |_| Message::Tick,
+                    );
+                }
+            }
             Message::ToggleQuickGuide => self.show_guide = !self.show_guide,
             Message::ChooseHostRole => {
                 self.tab = GuiTab::Host;
+                self.share_mode = ShareMode::Internet;
                 let st = self.state.clone();
-                let mode = self.share_mode;
                 let tok = self.named_token.clone();
                 let url = self.named_url.clone();
                 let local_url = self.local_room_url();
-                self.feedback = "Starting your Watch Party room & Internet link…".to_string();
+                self.feedback = "Starting your Watch Party room & free Internet link…".to_string();
                 self.feedback_is_error = false;
                 if !self.room_window_opened {
                     self.room_window_opened = true;
@@ -284,8 +308,16 @@ impl KinoSyncGui {
                 }
                 return Task::perform(
                     async move {
-                        if matches!(st.tunnel.current_status(), TunnelStatus::Stopped) {
-                            st.tunnel.start(mode, tok, url).await;
+                        if matches!(
+                            st.tunnel.current_status(),
+                            TunnelStatus::Stopped | TunnelStatus::OfflineOnly | TunnelStatus::Error { .. }
+                        ) {
+                            {
+                                let mut cfg = st.config.write().await;
+                                cfg.share_mode = ShareMode::Internet;
+                                let _ = cfg.save();
+                            }
+                            st.tunnel.start(ShareMode::Internet, tok, url).await;
                         }
                     },
                     |_| Message::Tick,
@@ -538,14 +570,16 @@ impl KinoSyncGui {
                     return Task::none();
                 }
                 self.publishing_party = true;
+                self.share_mode = ShareMode::Internet;
                 let st = self.state.clone();
                 let relay = self.relay_url.clone();
                 let backup = self.backup_relay_url.clone();
-                let invite = self.active_invite_url();
+                let custom_pub = self.custom_public_url.trim().trim_end_matches('/').to_string();
+                let tok = self.named_token.clone();
+                let nurl = self.named_url.clone();
                 let lan_url = Some(format!("http://{}:{}/r/{}", self.lan_ip, self.state.port, self.default_slug));
                 let slug = self.default_slug.clone();
-                let has_internet_link = self.tunnel_url.is_some() || !self.custom_public_url.trim().is_empty();
-                self.feedback = "Saving & publishing your Easy Party Code…".to_string();
+                self.feedback = "Connecting free Internet link & publishing your Easy Party Code (3–10s)…".to_string();
                 self.feedback_is_error = false;
                 return Task::perform(
                     async move {
@@ -554,21 +588,41 @@ impl KinoSyncGui {
                             cfg.party_name = pname.clone();
                             cfg.party_passphrase = ppass.clone();
                             cfg.rendezvous_enabled = true;
+                            cfg.share_mode = ShareMode::Internet;
                             let _ = cfg.save();
                         }
-                        if !has_internet_link {
+
+                        let mut base_url = if !custom_pub.is_empty() {
+                            Some(custom_pub)
+                        } else {
+                            st.tunnel.current_url()
+                        };
+
+                        if base_url.is_none() {
+                            if matches!(
+                                st.tunnel.current_status(),
+                                TunnelStatus::Stopped | TunnelStatus::OfflineOnly | TunnelStatus::Error { .. }
+                            ) {
+                                st.tunnel.start(ShareMode::Internet, tok, nurl).await;
+                            }
+                            base_url = st.tunnel.wait_for_ready_url(Duration::from_secs(18)).await;
+                        }
+
+                        let Some(base) = base_url else {
                             return RendezvousStatus {
                                 enabled: true,
                                 party_name: pname,
-                                relay_used: "Waiting for Internet link".to_string(),
+                                relay_used: "Connecting".to_string(),
                                 active_relays: Vec::new(),
                                 state: "pending".to_string(),
-                                message: "✓ Saved! Click 'Host a Watch Party' (or wait ~4s for your Internet link to connect) and your Party Code will publish automatically.".to_string(),
+                                message: "Saved! Your Internet link is still connecting — it will publish automatically as soon as it's ready. Same Wi-Fi works right now.".to_string(),
                                 last_published_url: None,
                                 last_published_at: None,
                                 retry_after_sec: 0,
                             };
-                        }
+                        };
+
+                        let invite = format!("{}/r/{}", base.trim_end_matches('/'), slug);
                         let room_arc = st.hub.get_or_create_room(&slug).await;
                         let (rname, has_pw) = {
                             let r = room_arc.read().await;
@@ -600,7 +654,7 @@ impl KinoSyncGui {
                     return Task::none();
                 }
                 self.join_busy = true;
-                self.feedback = "Decrypting live party link from EMQX / HiveMQ / Mosquitto / ntfy.sh…".to_string();
+                self.feedback = "Finding your friend's watch party…".to_string();
                 self.feedback_is_error = false;
                 let st = self.state.clone();
                 let pname = self.join_party_name.clone();
@@ -841,7 +895,7 @@ impl KinoSyncGui {
         .spacing(12)
         .align_y(Alignment::Center);
 
-        // Navigation Tabs
+        // Navigation Tabs (Simple & Non-Technical)
         let nav = row![
             button(text("Home").size(13))
                 .padding([8, 13])
@@ -851,7 +905,7 @@ impl KinoSyncGui {
                 .padding([8, 13])
                 .style(theme::tab_btn(self.tab == GuiTab::Host))
                 .on_press(Message::SwitchTab(GuiTab::Host)),
-            button(text("Join / Party Code").size(13))
+            button(text("Join Party").size(13))
                 .padding([8, 13])
                 .style(theme::tab_btn(self.tab == GuiTab::PartyCode))
                 .on_press(Message::SwitchTab(GuiTab::PartyCode)),
@@ -859,10 +913,6 @@ impl KinoSyncGui {
                 .padding([8, 13])
                 .style(theme::tab_btn(self.tab == GuiTab::Vault))
                 .on_press(Message::SwitchTab(GuiTab::Vault)),
-            button(text("Settings").size(13))
-                .padding([8, 13])
-                .style(theme::tab_btn(self.tab == GuiTab::Settings))
-                .on_press(Message::SwitchTab(GuiTab::Settings)),
             Space::with_width(Length::Fill),
             button(text("Open Room").size(13))
                 .padding([8, 15])
@@ -1026,25 +1076,26 @@ impl KinoSyncGui {
         let invite_url = self.active_invite_url();
         let lan_url = format!("http://{}:{}/r/{}", self.lan_ip, self.state.port, self.default_slug);
 
-        // Card 1: Connection Mode & Movie Selection
+        // Card 1: Automatic Internet + Local Wi-Fi Status Bar
         let mode_row = row![
-            button(text("Watch Over Internet (Cloudflare)").size(12.5))
-                .padding([8, 14])
-                .style(theme::tab_btn(self.share_mode == ShareMode::Internet))
-                .on_press(Message::SetShareMode(ShareMode::Internet)),
-            button(text("Same Wi-Fi / Offline Only").size(12.5))
-                .padding([8, 14])
-                .style(theme::tab_btn(self.share_mode == ShareMode::Offline))
-                .on_press(Message::SetShareMode(ShareMode::Offline)),
-            Space::with_width(Length::Fill),
+            column![
+                text("Works on Both Internet & Same Wi-Fi Automatically")
+                    .size(13.5)
+                    .color(theme::TEXT_PRIMARY),
+                text(if self.tunnel_url.is_some() {
+                    "Your free encrypted Internet link is live — friends anywhere or on your Wi-Fi can join."
+                } else {
+                    "Setting up your free Internet link automatically (takes ~3–10 seconds)…"
+                })
+                .size(11.5)
+                .color(theme::TEXT_SECONDARY),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
             button(text(if self.rotating_tunnel { "Refreshing…" } else { "Refresh Link" }).size(12))
                 .padding([8, 12])
                 .style(theme::secondary_btn)
                 .on_press(Message::RotateTunnel),
-            button(text("Pause Link").size(12))
-                .padding([8, 12])
-                .style(theme::danger_btn)
-                .on_press(Message::StopParty),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -1054,7 +1105,7 @@ impl KinoSyncGui {
                 column![
                     text("Step 1 — Pick Your Movie (Optional)").size(14).color(theme::TEXT_PRIMARY),
                     text(if self.selected_movie_label.is_empty() {
-                        "Pick a movie file on your computer for native 4K Twin-Play or Host Streaming."
+                        "Drop movies in ~/KinoSync Movies, or open the room for YouTube, Netflix & screen share."
                     } else {
                         &self.selected_movie_label
                     })
@@ -1071,8 +1122,8 @@ impl KinoSyncGui {
                     .padding([9, 13])
                     .style(theme::secondary_btn)
                     .on_press(Message::OpenMoviesFolder),
-                button(text("Choose Movie File…").size(13))
-                    .padding([9, 15])
+                button(text("Choose Movie…").size(12.5))
+                    .padding([9, 13])
                     .style(theme::secondary_btn)
                     .on_press(Message::PickMovieFile),
                 button(text("Open Screening Room").size(13))
@@ -1088,15 +1139,15 @@ impl KinoSyncGui {
 
         // Card 2: Invite & QR Code
         let qr_widget = svg(svg::Handle::from_memory(self.qr_svg_bytes.clone()))
-            .width(148)
-            .height(148);
+            .width(142)
+            .height(142);
 
         let invite_details = column![
-            text("Step 2 — Invite Your Partner").size(14).color(theme::TEXT_PRIMARY),
+            text("Step 2 — Share Link or QR Code").size(14).color(theme::TEXT_PRIMARY),
             text(if self.tunnel_url.is_some() {
-                "Send this link (or let your partner scan the QR code). Zero download needed on their side!"
+                "Send this link (or scan QR). Works on phones & computers with zero download needed."
             } else {
-                "Waiting for Cloudflare Internet link — or share the Same Wi-Fi link below immediately:"
+                "Creating your free Internet link… Same Wi-Fi link below works right now:"
             })
             .size(12)
             .color(theme::TEXT_SECONDARY),
@@ -1109,7 +1160,7 @@ impl KinoSyncGui {
                     .padding([8, 14])
                     .style(theme::primary_btn)
                     .on_press(Message::CopyInviteLink),
-                button(text("Copy Message for Partner").size(12.5))
+                button(text("Copy Message for Friend").size(12.5))
                     .padding([8, 14])
                     .style(theme::secondary_btn)
                     .on_press(Message::CopyInviteMessage),
@@ -1130,12 +1181,56 @@ impl KinoSyncGui {
             .padding(16)
             .style(theme::panel_box);
 
-        // Card 3: Room PIN Security
+        // Card 3: Easy Party Code (Just 2 boxes + 1 button — zero URLs or technical jargon!)
+        let party_code_card = container(
+            column![
+                text("Step 3 — Easy Party Code (Skip Sending Links)").size(14).color(theme::TEXT_PRIMARY),
+                text("Pick a Party Name & Passphrase once. Your friend clicks Join Party and types those two words—your link updates automatically.")
+                    .size(12)
+                    .color(theme::TEXT_SECONDARY),
+                row![
+                    text_input("Party Name (e.g. cozy-cinema)", &self.party_name)
+                        .on_input(Message::PartyNameChanged)
+                        .padding(9)
+                        .style(theme::dark_input),
+                    text_input("Shared Passphrase", &self.party_pass)
+                        .on_input(Message::PartyPassChanged)
+                        .secure(true)
+                        .padding(9)
+                        .style(theme::dark_input),
+                    button(text(if self.publishing_party {
+                        "Publishing…"
+                    } else if self.rendezvous_status.state == "published" {
+                        "Live ✓ (Update)"
+                    } else {
+                        "Enable & Publish"
+                    }).size(12.5))
+                        .padding([9, 15])
+                        .style(theme::primary_btn)
+                        .on_press(Message::PublishPartyCode),
+                ]
+                .spacing(8),
+                text(&self.rendezvous_status.message)
+                    .size(12)
+                    .color(if self.rendezvous_status.state == "published" {
+                        theme::OK_EMERALD
+                    } else if self.rendezvous_status.state == "rate_limited" {
+                        theme::WARN_AMBER
+                    } else {
+                        theme::TEXT_SECONDARY
+                    }),
+            ]
+            .spacing(9),
+        )
+        .padding(16)
+        .style(theme::panel_box);
+
+        // Card 4: Optional Room PIN Security
         let pin_card = container(
             row![
                 column![
                     text("Optional Room PIN / Password").size(13.5).color(theme::TEXT_PRIMARY),
-                    text("Changes apply live without restarting your screening room.")
+                    text("Add a quick PIN if you want extra privacy for this screening room.")
                         .size(11.5)
                         .color(theme::TEXT_SECONDARY),
                 ]
@@ -1162,9 +1257,10 @@ impl KinoSyncGui {
         .style(theme::panel_box);
 
         let mut col = column![
-            container(mode_row).padding(12).style(theme::panel_box),
+            container(mode_row).padding(14).style(theme::panel_box),
             movie_card,
             invite_card,
+            party_code_card,
             pin_card,
         ]
         .spacing(12);
@@ -1174,7 +1270,7 @@ impl KinoSyncGui {
                 container(
                     row![
                         text(message).size(12).color(theme::DANGER_CORAL).width(Length::Fill),
-                        button(text("Retry Tunnel").size(12))
+                        button(text("Retry Internet Link").size(12))
                             .padding([6, 12])
                             .style(theme::primary_btn)
                             .on_press(Message::StartOrRestartParty),
@@ -1191,79 +1287,47 @@ impl KinoSyncGui {
     }
 
     fn view_party_code_tab(&self) -> Element<'_, Message> {
-        let host_publish_card = container(
-            column![
-                text("Auto-Send My Link (Encrypted Party Code)").size(15).color(theme::TEXT_PRIMARY),
-                text("Never text trycloudflare URLs again! Pick a Party Name & Passphrase once. KinoSync encrypts your live link with AES-256-GCM and publishes across EMQX + HiveMQ + Mosquitto + ntfy.sh automatically whenever your tunnel starts or rotates.")
-                    .size(12)
-                    .color(theme::TEXT_SECONDARY),
-                row![
-                    text_input("Party Name (e.g. cozy-cinema)", &self.party_name)
-                        .on_input(Message::PartyNameChanged)
-                        .padding(9)
-                        .style(theme::dark_input),
-                    text_input("Shared Passphrase", &self.party_pass)
-                        .on_input(Message::PartyPassChanged)
-                        .secure(true)
-                        .padding(9)
-                        .style(theme::dark_input),
-                    button(text(if self.publishing_party {
-                        "Publishing…"
-                    } else if self.rendezvous_status.state == "published" {
-                        "Published ✓ (Update)"
-                    } else {
-                        "Enable & Publish"
-                    }).size(12.5))
-                        .padding([9, 15])
-                        .style(theme::primary_btn)
-                        .on_press(Message::PublishPartyCode),
-                ]
-                .spacing(8),
-                text(&self.rendezvous_status.message)
-                    .size(12)
-                    .color(if self.rendezvous_status.state == "published" {
-                        theme::OK_EMERALD
-                    } else if self.rendezvous_status.state == "rate_limited" {
-                        theme::WARN_AMBER
-                    } else {
-                        theme::TEXT_SECONDARY
-                    }),
-            ]
-            .spacing(10),
-        )
-        .padding(16)
-        .style(theme::panel_box);
-
         let partner_join_card = container(
             column![
-                text("Join a Partner's Watch Party").size(15).color(theme::TEXT_PRIMARY),
-                text("Type the Party Name & Passphrase your partner shared with you — KinoSync finds their encrypted live link automatically across all 4 global relays!")
-                    .size(12)
+                text("Join a Friend's Watch Party").size(16).color(theme::TEXT_PRIMARY),
+                text("Type the Party Name & Passphrase your friend shared with you — KinoSync opens their screening room automatically.")
+                    .size(12.5)
                     .color(theme::TEXT_SECONDARY),
                 row![
-                    text_input("Partner's Party Name", &self.join_party_name)
+                    text_input("Friend's Party Name", &self.join_party_name)
                         .on_input(Message::JoinPartyNameChanged)
-                        .padding(9)
+                        .padding(10)
                         .style(theme::dark_input),
                     text_input("Shared Passphrase", &self.join_party_pass)
                         .on_input(Message::JoinPartyPassChanged)
                         .secure(true)
-                        .padding(9)
+                        .padding(10)
                         .style(theme::dark_input),
-                    button(text(if self.join_busy { "Finding…" } else { "Find & Join" }).size(12.5))
-                        .padding([9, 16])
+                    button(text(if self.join_busy { "Finding…" } else { "Find & Join" }).size(13))
+                        .padding([10, 18])
                         .style(theme::primary_btn)
                         .on_press(Message::FindAndJoinParty),
                 ]
                 .spacing(8),
-                text("Manual Fallback — paste a direct room link if relays are blocked:").size(11.5).color(theme::TEXT_MUTED),
+            ]
+            .spacing(12),
+        )
+        .padding(18)
+        .style(theme::panel_box);
+
+        let link_join_card = container(
+            column![
+                text("Or Open an Invite Link").size(14).color(theme::TEXT_PRIMARY),
+                text("If your friend sent you a direct link in WhatsApp or chat, paste it here:")
+                    .size(12)
+                    .color(theme::TEXT_SECONDARY),
                 row![
-                    text_input("https://....trycloudflare.com/r/screening", &self.join_manual_url)
+                    text_input("Paste invite link here…", &self.join_manual_url)
                         .on_input(Message::JoinManualUrlChanged)
-                        .padding(8)
+                        .padding(9)
                         .style(theme::dark_input),
-                    button(text("Open Link").size(12))
-                        .padding([8, 14])
+                    button(text("Open Link").size(12.5))
+                        .padding([9, 16])
                         .style(theme::secondary_btn)
                         .on_press(Message::FindAndJoinParty),
                 ]
@@ -1274,7 +1338,7 @@ impl KinoSyncGui {
         .padding(16)
         .style(theme::panel_box);
 
-        column![host_publish_card, partner_join_card].spacing(14).into()
+        column![partner_join_card, link_join_card].spacing(14).into()
     }
 
     fn view_vault_tab(&self) -> Element<'_, Message> {
@@ -1367,9 +1431,37 @@ impl KinoSyncGui {
             }
         }
 
+        let updates_card = container(
+            column![
+                text("App Version & Updates").size(15).color(theme::TEXT_PRIMARY),
+                text(format!("Installed version: v{APP_VERSION}"))
+                    .size(12)
+                    .color(theme::TEXT_SECONDARY),
+                row![
+                    button(text("Check for Updates").size(12.5))
+                        .padding([8, 14])
+                        .style(theme::primary_btn)
+                        .on_press(Message::CheckUpdates),
+                    button(text("Install Shortcuts").size(12.5))
+                        .padding([8, 14])
+                        .style(theme::secondary_btn)
+                        .on_press(Message::InstallShortcuts),
+                    button(text("Rollback Update").size(12.5))
+                        .padding([8, 14])
+                        .style(theme::secondary_btn)
+                        .on_press(Message::RollbackUpdate),
+                ]
+                .spacing(8),
+            ]
+            .spacing(10),
+        )
+        .padding(16)
+        .style(theme::panel_box);
+
         column![
             container(hist_col).padding(16).style(theme::panel_box),
             container(viewers_col).padding(16).style(theme::panel_box),
+            updates_card,
         ]
         .spacing(14)
         .into()

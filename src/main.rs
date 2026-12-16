@@ -207,12 +207,15 @@ fn main() {
     }
 
     let mut cfg = AppConfig::load();
-    if let Some(p) = args.port {
-        cfg.port = p;
-    }
-    if args.offline {
-        cfg.share_mode = ShareMode::Offline;
-    }
+    // Always default to Internet + Local Wi-Fi unless --offline was explicitly requested on this launch
+    // so users can never get accidentally stuck in Offline mode from an earlier run.
+    let bind_port = args.port.unwrap_or(cfg.port);
+    let runtime_share_mode = if args.offline {
+        ShareMode::Offline
+    } else {
+        cfg.share_mode = ShareMode::Internet;
+        ShareMode::Internet
+    };
     if let Some(tok) = args.token {
         cfg.named_tunnel_token = tok;
     }
@@ -251,7 +254,7 @@ fn main() {
         .expect("Failed creating Tokio runtime");
 
     let (bound_port, state) = rt.block_on(async {
-        let mut listener = tokio::net::TcpListener::bind(("0.0.0.0", cfg.port)).await;
+        let mut listener = tokio::net::TcpListener::bind(("0.0.0.0", bind_port)).await;
         if listener.is_err() {
             listener = tokio::net::TcpListener::bind(("0.0.0.0", 0)).await;
         }
@@ -280,7 +283,7 @@ fn main() {
             state
                 .tunnel
                 .start(
-                    cfg.share_mode,
+                    runtime_share_mode,
                     cfg.named_tunnel_token.clone(),
                     cfg.named_tunnel_url.clone(),
                 )
@@ -384,15 +387,15 @@ fn main() {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 eprintln!("Desktop GUI unavailable ({e}) — keeping server alive in CLI/Browser mode.");
-                rt.block_on(cli::run_interactive_cli(state.clone(), cfg.share_mode));
+                rt.block_on(cli::run_interactive_cli(state.clone(), runtime_share_mode));
             }
             Err(_) => {
                 eprintln!("Desktop GUI encountered a graphics driver issue — server stays alive at http://127.0.0.1:{bound_port} (see ~/.kinosync/logs/kinosync.log).");
-                rt.block_on(cli::run_interactive_cli(state.clone(), cfg.share_mode));
+                rt.block_on(cli::run_interactive_cli(state.clone(), runtime_share_mode));
             }
         }
     } else {
-        rt.block_on(cli::run_interactive_cli(state.clone(), cfg.share_mode));
+        rt.block_on(cli::run_interactive_cli(state.clone(), runtime_share_mode));
     }
 
     // Deterministic cleanup: stop cloudflared, virtual browser, and clear PID state

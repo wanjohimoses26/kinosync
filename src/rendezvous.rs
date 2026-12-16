@@ -516,11 +516,6 @@ impl RendezvousManager {
             st.last_party = party_name.to_string();
             st.last_publish = Some(Instant::now());
             let summary = succeeded.join(" + ");
-            let extra = if rate_limit_notice.is_some() {
-                " (ntfy.sh rate-limited — MQTT backups active!)"
-            } else {
-                ""
-            };
             st.status = RendezvousStatus {
                 enabled: true,
                 party_name: party_name.to_string(),
@@ -528,7 +523,7 @@ impl RendezvousManager {
                 active_relays: succeeded,
                 state: "published".to_string(),
                 message: format!(
-                    "Encrypted Party Code live on {summary}{extra} — partner just enters \"{party_name}\" + passphrase!"
+                    "Live! Tell your friend to click Join and enter \"{party_name}\" + your passphrase."
                 ),
                 last_published_url: Some(url.to_string()),
                 last_published_at: Some(Utc::now().timestamp()),
@@ -646,7 +641,7 @@ impl RendezvousManager {
         }
 
         newest.ok_or_else(|| {
-            "No active party found across EMQX, HiveMQ, Mosquitto, or ntfy.sh — check Party Name & Passphrase or paste the manual link."
+            "No active party found with that Party Name & Passphrase — double-check spelling or ask your friend to click Enable & Publish."
                 .to_string()
         })
     }

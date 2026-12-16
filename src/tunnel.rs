@@ -72,6 +72,31 @@ impl TunnelSupervisor {
         }
     }
 
+    /// Waits up to `max_wait` for a Ready Internet URL (returns immediately if already Ready).
+    pub async fn wait_for_ready_url(&self, max_wait: Duration) -> Option<String> {
+        if let TunnelStatus::Ready { url, .. } = self.current_status() {
+            return Some(url);
+        }
+        let mut rx = self.status_rx.clone();
+        let deadline = Instant::now() + max_wait;
+        loop {
+            let cur = rx.borrow().clone();
+            if let TunnelStatus::Ready { url, .. } = cur {
+                return Some(url);
+            }
+            if matches!(cur, TunnelStatus::OfflineOnly | TunnelStatus::Error { .. }) {
+                return None;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return self.current_url();
+            }
+            if tokio::time::timeout(rem, rx.changed()).await.is_err() {
+                return self.current_url();
+            }
+        }
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<TunnelEvent> {
         self.events_tx.subscribe()
     }
@@ -134,17 +159,13 @@ impl TunnelSupervisor {
     }
 
     async fn supervise_loop(self: Arc<Self>, named_token: String, named_url: String) {
-        let binary = match self.ensure_cloudflared().await {
-            Ok(p) => p,
-            Err(e) => {
-                self.emit(TunnelStatus::Error { message: e });
-                return;
-            }
-        };
-
+        let cf_binary = self.ensure_cloudflared().await.ok();
         let mut restarts: u32 = 0;
         let mut backoff_sec: u64 = 2;
         let mut cmd_rx = self.control_tx.subscribe();
+        // Provider cycle: 0 = Cloudflare (primary), 1 = localhost.run (instant HTTPS backup), 2 = serveo.net (backup 2)
+        let mut cf_cooldown_until: Option<Instant> = None;
+        let mut ssh_backup_idx: usize = 0;
 
         while *self.running.lock().await {
             self.emit(if restarts == 0 {
@@ -152,13 +173,29 @@ impl TunnelSupervisor {
             } else {
                 TunnelStatus::Reconnecting {
                     attempt: restarts,
-                    reason: "Establishing fresh Cloudflare edge tunnel".to_string(),
+                    reason: "Connecting to a fresh Internet tunnel…".to_string(),
                 }
             });
 
-            let run_result = self
-                .spawn_and_monitor(&binary, &named_token, &named_url, restarts, &mut cmd_rx)
-                .await;
+            let cf_allowed = cf_binary.is_some()
+                && cf_cooldown_until
+                    .map(|until| Instant::now() >= until)
+                    .unwrap_or(true);
+
+            let run_result = if cf_allowed {
+                let bin = cf_binary.as_ref().unwrap();
+                self.spawn_and_monitor_cloudflare(bin, &named_token, &named_url, restarts, &mut cmd_rx)
+                    .await
+            } else {
+                let provider = if ssh_backup_idx % 2 == 0 {
+                    BackupProvider::LocalhostRun
+                } else {
+                    BackupProvider::Serveo
+                };
+                ssh_backup_idx = ssh_backup_idx.wrapping_add(1);
+                self.spawn_and_monitor_ssh_backup(provider, restarts, &mut cmd_rx)
+                    .await
+            };
 
             self.kill_active_child().await;
 
@@ -173,12 +210,27 @@ impl TunnelSupervisor {
                     backoff_sec = 1;
                     continue;
                 }
+                MonitorOutcome::CloudflareRateLimited => {
+                    // Cloudflare Quick Tunnel returned 429 — seamlessly switch to zero-config HTTPS backup immediately!
+                    cf_cooldown_until = Some(Instant::now() + Duration::from_secs(300));
+                    restarts += 1;
+                    backoff_sec = 1;
+                    self.emit(TunnelStatus::Reconnecting {
+                        attempt: restarts,
+                        reason: "Cloudflare busy — switching to instant backup Internet link…".to_string(),
+                    });
+                    continue;
+                }
                 MonitorOutcome::Disconnected(reason) => {
+                    if cf_allowed && named_token.trim().is_empty() {
+                        // Try backup HTTPS tunnel right away if Cloudflare failed to establish
+                        cf_cooldown_until = Some(Instant::now() + Duration::from_secs(120));
+                    }
                     restarts += 1;
                     if restarts > 20 {
                         self.emit(TunnelStatus::Error {
                             message: format!(
-                                "Tunnel repeatedly disconnected ({reason}). Click Rotate Tunnel or switch to Same Wi-Fi mode."
+                                "Could not keep an Internet link open ({reason}). Your Same Wi-Fi link still works, or click Retry."
                             ),
                         });
                         break;
@@ -191,13 +243,153 @@ impl TunnelSupervisor {
                         _ = sleep(Duration::from_secs(backoff_sec)) => {}
                         Ok(TunnelCommand::Stop) = cmd_rx.recv() => break,
                     }
-                    backoff_sec = (backoff_sec * 2).min(20);
+                    backoff_sec = (backoff_sec * 2).min(15);
                 }
             }
         }
     }
 
-    async fn spawn_and_monitor(
+    async fn spawn_and_monitor_ssh_backup(
+        &self,
+        provider: BackupProvider,
+        restarts: u32,
+        cmd_rx: &mut broadcast::Receiver<TunnelCommand>,
+    ) -> MonitorOutcome {
+        let ssh_bin = if cfg!(target_os = "windows") { "ssh.exe" } else { "ssh" };
+        let null_dev = if cfg!(target_os = "windows") { "NUL" } else { "/dev/null" };
+        let forward = format!("80:127.0.0.1:{}", self.port);
+
+        let mut cmd = Command::new(ssh_bin);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .args([
+                "-T",
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-o",
+                &format!("UserKnownHostsFile={null_dev}"),
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=8",
+                "-o",
+                "ServerAliveInterval=20",
+                "-o",
+                "ServerAliveCountMax=3",
+                "-R",
+                &forward,
+            ]);
+
+        match provider {
+            BackupProvider::LocalhostRun => {
+                cmd.args(["nokey@localhost.run", "--", "--output", "json"]);
+            }
+            BackupProvider::Serveo => {
+                cmd.arg("serveo.net");
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child: Child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => return MonitorOutcome::Disconnected(format!("Backup tunnel unavailable ({e})")),
+        };
+
+        if let Some(pid) = child.id() {
+            *self.child_pid.lock().await = Some(pid);
+        }
+
+        let (line_tx, mut line_rx) = tokio::sync::mpsc::channel::<String>(128);
+        if let Some(stderr) = child.stderr.take() {
+            let tx = line_tx.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let _ = tx.send(line).await;
+                }
+            });
+        }
+        if let Some(stdout) = child.stdout.take() {
+            let tx = line_tx.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let _ = tx.send(line).await;
+                }
+            });
+        }
+        drop(line_tx);
+
+        let mut discovered_url: Option<String> = None;
+        let mut consecutive_probe_fails: u32 = 0;
+        let started_at = Instant::now();
+        let mut health_tick = tokio::time::interval(Duration::from_secs(45));
+        health_tick.tick().await;
+        let mut boot_tick = tokio::time::interval(Duration::from_secs(12));
+        boot_tick.tick().await;
+
+        loop {
+            tokio::select! {
+                ctrl = cmd_rx.recv() => {
+                    match ctrl {
+                        Ok(TunnelCommand::Stop) => {
+                            let _ = child.kill().await;
+                            return MonitorOutcome::ManualStop;
+                        }
+                        Ok(TunnelCommand::Rotate) => {
+                            let _ = child.kill().await;
+                            return MonitorOutcome::ManualRotate;
+                        }
+                        _ => {}
+                    }
+                }
+                maybe_line = line_rx.recv() => {
+                    match maybe_line {
+                        Some(line) => {
+                            if discovered_url.is_none() {
+                                if let Some(url) = extract_backup_tunnel_url(&line) {
+                                    discovered_url = Some(url.clone());
+                                    self.emit(TunnelStatus::Ready { url, restarts });
+                                }
+                            }
+                        }
+                        None => {
+                            let status = child.wait().await;
+                            return MonitorOutcome::Disconnected(format!("Backup tunnel closed ({status:?})"));
+                        }
+                    }
+                }
+                _ = boot_tick.tick(), if discovered_url.is_none() => {
+                    if started_at.elapsed() >= Duration::from_secs(12) {
+                        let _ = child.kill().await;
+                        return MonitorOutcome::Disconnected("Backup tunnel timed out".to_string());
+                    }
+                }
+                _ = health_tick.tick(), if discovered_url.is_some() => {
+                    if let Some(ref url) = discovered_url {
+                        if probe_tunnel_health(url).await {
+                            consecutive_probe_fails = 0;
+                        } else {
+                            consecutive_probe_fails += 1;
+                            if consecutive_probe_fails >= 4 {
+                                let _ = child.kill().await;
+                                return MonitorOutcome::Disconnected("Internet link became unreachable; refreshing".to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn spawn_and_monitor_cloudflare(
         &self,
         binary: &PathBuf,
         named_token: &str,
@@ -268,6 +460,7 @@ impl TunnelSupervisor {
         };
         let mut edge_registered = false;
         let mut marked_ready = false;
+        let mut saw_429 = false;
         let mut consecutive_probe_fails: u32 = 0;
         let started_at = Instant::now();
         let mut health_tick = tokio::time::interval(Duration::from_secs(45));
@@ -291,6 +484,9 @@ impl TunnelSupervisor {
                 maybe_line = line_rx.recv() => {
                     match maybe_line {
                         Some(line) => {
+                            if line.contains("status 429") || line.contains("Too Many Requests") {
+                                saw_429 = true;
+                            }
                             if discovered_url.is_none() {
                                 if let Some(url) = extract_trycloudflare_url(&line) {
                                     discovered_url = Some(url.clone());
@@ -306,6 +502,10 @@ impl TunnelSupervisor {
                                     if verify_dns_propagated(url).await {
                                         marked_ready = true;
                                         self.emit(TunnelStatus::Ready { url: url.clone(), restarts });
+                                    } else if named_token.trim().is_empty() {
+                                        // DNS failed to propagate on Cloudflare Quick Tunnel — fail over to instant backup!
+                                        let _ = child.kill().await;
+                                        return MonitorOutcome::CloudflareRateLimited;
                                     } else {
                                         marked_ready = true;
                                         self.emit(TunnelStatus::Ready { url: url.clone(), restarts });
@@ -315,19 +515,17 @@ impl TunnelSupervisor {
                         }
                         None => {
                             let status = child.wait().await;
+                            if saw_429 {
+                                return MonitorOutcome::CloudflareRateLimited;
+                            }
                             return MonitorOutcome::Disconnected(format!("cloudflared exited ({status:?})"));
                         }
                     }
                 }
                 _ = health_tick.tick() => {
-                    if !marked_ready && started_at.elapsed() > Duration::from_secs(35) {
-                        if let Some(ref url) = discovered_url {
-                            marked_ready = true;
-                            self.emit(TunnelStatus::Ready { url: url.clone(), restarts });
-                        } else {
-                            let _ = child.kill().await;
-                            return MonitorOutcome::Disconnected("Timed out waiting for Cloudflare tunnel URL".to_string());
-                        }
+                    if !marked_ready && started_at.elapsed() > Duration::from_secs(30) {
+                        let _ = child.kill().await;
+                        return MonitorOutcome::CloudflareRateLimited;
                     } else if marked_ready {
                         // Gentle reachability check: NEVER kill a working tunnel on a single brief ISP/hairpin hiccup!
                         // Require 4 consecutive failed probes (~3 minutes down) before rotating automatically.
@@ -443,9 +641,15 @@ impl TunnelSupervisor {
     }
 }
 
+enum BackupProvider {
+    LocalhostRun,
+    Serveo,
+}
+
 enum MonitorOutcome {
     ManualStop,
     ManualRotate,
+    CloudflareRateLimited,
     Disconnected(String),
 }
 
@@ -530,6 +734,27 @@ pub fn extract_trycloudflare_url(line: &str) -> Option<String> {
     }
 }
 
+pub fn extract_backup_tunnel_url(line: &str) -> Option<String> {
+    let mut search = line;
+    while let Some(idx) = search.find("https://") {
+        let rest = &search[idx..];
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '/')))
+            .unwrap_or(rest.len());
+        let candidate = rest[..end].trim_end_matches('/');
+        // Ignore generic docs/admin URLs; accept only actual assigned tunnel subdomains
+        if (candidate.contains(".lhr.life")
+            || candidate.contains(".serveousercontent.com")
+            || candidate.contains(".serveo.net"))
+            && candidate.len() > "https://a.lhr.life".len()
+        {
+            return Some(candidate.to_string());
+        }
+        search = &rest[8..];
+    }
+    None
+}
+
 async fn verify_dns_propagated(url: &str) -> bool {
     let host = url
         .trim_start_matches("https://")
@@ -549,32 +774,34 @@ async fn verify_dns_propagated(url: &str) -> bool {
         Err(_) => return false,
     };
 
-    // Query Cloudflare 1.1.1.1 DoH directly to bypass stale local ISP/OS negative DNS caches
-    let doh_url = format!("https://1.1.1.1/dns-query?name={host}&type=AAAA");
-    let doh_url_a = format!("https://1.1.1.1/dns-query?name={host}&type=A");
+    // Wait 5 seconds FIRST so we never poison 1.1.1.1's 60s negative NXDOMAIN cache
+    // before Cloudflare finishes publishing the new quick-tunnel DNS record!
+    sleep(Duration::from_secs(5)).await;
 
-    for attempt in 0..10 {
-        for q in [&doh_url_a, &doh_url] {
-            if let Ok(res) = client
-                .get(q.as_str())
-                .header("accept", "application/dns-json")
-                .send()
-                .await
-            {
-                if let Ok(json) = res.json::<serde_json::Value>().await {
-                    let status = json.get("Status").and_then(|v| v.as_i64()).unwrap_or(3);
-                    let has_ans = json
-                        .get("Answer")
-                        .and_then(|v| v.as_array())
-                        .map(|a| !a.is_empty())
-                        .unwrap_or(false);
-                    if status == 0 && has_ans {
-                        return true;
-                    }
+    let doh_cf = format!("https://1.1.1.1/dns-query?name={host}&type=A");
+    let doh_goog = format!("https://dns.google/resolve?name={host}&type=A");
+
+    for attempt in 0..5 {
+        let q = if attempt % 2 == 0 { &doh_goog } else { &doh_cf };
+        if let Ok(res) = client
+            .get(q.as_str())
+            .header("accept", "application/dns-json")
+            .send()
+            .await
+        {
+            if let Ok(json) = res.json::<serde_json::Value>().await {
+                let status = json.get("Status").and_then(|v| v.as_i64()).unwrap_or(3);
+                let has_ans = json
+                    .get("Answer")
+                    .and_then(|v| v.as_array())
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false);
+                if status == 0 && has_ans {
+                    return true;
                 }
             }
         }
-        sleep(Duration::from_millis(600 + attempt * 200)).await;
+        sleep(Duration::from_secs(3)).await;
     }
     false
 }
@@ -626,5 +853,13 @@ mod tests {
             Some("https://warm-amber-cinema-42.trycloudflare.com")
         );
         assert_eq!(extract_trycloudflare_url("no url here"), None);
+        assert_eq!(
+            extract_backup_tunnel_url(r#"{"address":"https://97b9da29ada30a.app.lhr.life\r\ncreate"}"#).as_deref(),
+            Some("https://97b9da29ada30a.app.lhr.life")
+        );
+        assert_eq!(
+            extract_backup_tunnel_url("Forwarding HTTP traffic from https://abc123.serveousercontent.com").as_deref(),
+            Some("https://abc123.serveousercontent.com")
+        );
     }
 }
