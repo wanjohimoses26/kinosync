@@ -5,6 +5,12 @@ A line `min_version: X.Y.Z` or `critical: true` inside a release's notes makes t
 
 ## [Unreleased]
 
+## [1.0.5] - 2026-12-16
+
+### Simplified Launch (Single Window!)
+- **One Single App Window on Launch:** Typing `kinosync` (or clicking the KinoSync app icon) now opens **only the main KinoSync App window** directly — no separate Watch Party Control Center window cluttering your desktop or creating duplicate tabs. (Power users can still pass `kinosync --control-center` if they want the legacy Control Center.)
+- **Built-In Updates & Clean Quit Inside the Main App:** Added automatic update notification + 1-click **Update Now** and a clean host-only **Quit** button right in the Lobby header, plus live auto-refresh as your free Internet link connects.
+
 ## [1.0.4] - 2026-12-16
 
 ### Fixed & Polished

@@ -38,9 +38,13 @@ struct Args {
     #[command(subcommand)]
     command: Option<SubCmd>,
 
-    /// Run in interactive terminal CLI mode instead of opening the Native Desktop GUI
+    /// Run in terminal-only CLI mode without opening any desktop window
     #[arg(long)]
     cli: bool,
+
+    /// Optional: launch the separate legacy Watch Party Control Center window
+    #[arg(long, alias = "gui")]
+    control_center: bool,
 
     /// Run in Offline / Same Wi-Fi mode only (do not start Cloudflare Tunnel)
     #[arg(long)]
@@ -267,6 +271,7 @@ fn main() {
             rendezvous: Arc::clone(&rendezvous),
             config: Arc::new(RwLock::new(cfg.clone())),
             port,
+            shutdown: Arc::new(tokio::sync::Notify::new()),
         };
 
         let router = build_router(state.clone());
@@ -278,8 +283,8 @@ fn main() {
             .await;
         });
 
-        // In CLI mode start hosting immediately; in GUI mode let the user choose Host vs Join first!
-        if args.cli || !has_graphical_display() {
+        // Start hosting tunnel immediately in single-window Main App & CLI modes
+        if !args.control_center || args.cli || !has_graphical_display() {
             state
                 .tunnel
                 .start(
@@ -366,18 +371,18 @@ fn main() {
         (port, state)
     });
 
-    let use_gui = !args.cli && has_graphical_display();
+    // By default, open JUST ONE clean KinoSync Main App window (no duplicate Control Center window!).
+    // Users who explicitly want the legacy Control Center can pass `kinosync --control-center`.
+    let use_control_center = args.control_center && !args.cli && has_graphical_display();
 
-    // In CLI mode, auto-open the room right away unless --no-open is set.
-    // In GUI mode, the Welcome screen asks Host vs Join first so joiners aren't dumped into an empty Host tab!
-    if !use_gui && cfg.auto_open_room && !args.no_open && has_graphical_display() {
+    if !use_control_center && cfg.auto_open_room && !args.no_open && has_graphical_display() {
         let open_url = format!("http://127.0.0.1:{bound_port}/");
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(450));
+            std::thread::sleep(std::time::Duration::from_millis(350));
             gui::window_launcher::open_screening_room_window(&open_url);
         });
     }
-    if use_gui {
+    if use_control_center {
         let gui_state = state.clone();
         let gui_cfg = cfg.clone();
         let gui_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
@@ -386,11 +391,11 @@ fn main() {
         match gui_outcome {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                eprintln!("Desktop GUI unavailable ({e}) — keeping server alive in CLI/Browser mode.");
+                eprintln!("Control Center unavailable ({e}) — keeping server alive in Main App mode.");
                 rt.block_on(cli::run_interactive_cli(state.clone(), runtime_share_mode));
             }
             Err(_) => {
-                eprintln!("Desktop GUI encountered a graphics driver issue — server stays alive at http://127.0.0.1:{bound_port} (see ~/.kinosync/logs/kinosync.log).");
+                eprintln!("Control Center encountered a graphics driver issue — server stays alive at http://127.0.0.1:{bound_port} (see ~/.kinosync/logs/kinosync.log).");
                 rt.block_on(cli::run_interactive_cli(state.clone(), runtime_share_mode));
             }
         }

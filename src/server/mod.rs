@@ -50,6 +50,7 @@ pub struct AppState {
     pub rendezvous: Arc<RendezvousManager>,
     pub config: Arc<RwLock<AppConfig>>,
     pub port: u16,
+    pub shutdown: Arc<tokio::sync::Notify>,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -87,6 +88,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/movies-folder", get(api_list_movies_folder))
         .route("/api/movies-folder/open", post(api_open_movies_folder))
         .route("/api/update/check", get(api_update_check))
+        .route("/api/update/apply", post(api_update_apply))
+        .route("/api/shutdown", post(api_shutdown))
         .route("/media/{token}/stream", get(media_stream_raw))
         .route("/media/{token}/download", get(media_download_raw))
         .route("/media/{token}/remux.mp4", get(media_stream_remux))
@@ -946,6 +949,44 @@ async fn api_update_check() -> impl IntoResponse {
         Ok(info) => Json(json!({ "update": info })),
         Err(e) => Json(json!({ "update": null, "error": e })),
     }
+}
+
+async fn api_update_apply(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_local_request(&headers, addr) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Host computer only" }))).into_response();
+    }
+    match updater::check_for_update().await {
+        Ok(Some(info)) => match updater::apply_update(&info).await {
+            Ok(_) => Json(json!({
+                "ok": true,
+                "version": info.latest_version,
+                "message": format!("Updated to v{}! Close and reopen KinoSync to launch the new version.", info.latest_version)
+            }))
+            .into_response(),
+            Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+        },
+        Ok(None) => Json(json!({ "ok": true, "message": format!("Already up to date (v{APP_VERSION}).") })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn api_shutdown(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_local_request(&headers, addr) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Host computer only" }))).into_response();
+    }
+    let notify = Arc::clone(&state.shutdown);
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        notify.notify_waiters();
+    });
+    Json(json!({ "ok": true, "message": "KinoSync is shutting down cleanly." })).into_response()
 }
 
 async fn media_stream_raw(

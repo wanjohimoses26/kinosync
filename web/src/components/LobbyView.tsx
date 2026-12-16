@@ -3,6 +3,7 @@ import {
   Check,
   Clock,
   Copy,
+  Download,
   Film,
   Globe,
   HelpCircle,
@@ -10,6 +11,7 @@ import {
   Lock,
   Play,
   Plus,
+  Power,
   RefreshCw,
   Trash2,
   Users,
@@ -62,6 +64,10 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
   const [history, setHistory] = useState<WatchHistoryEntry[]>([]);
   const [showCreate, setShowCreate] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<{ latest_version: string; notes: string } | null>(null);
+  const [updatingApp, setUpdatingApp] = useState(false);
+  const [updateNotice, setUpdateNotice] = useState<string | null>(null);
+  const [quitting, setQuitting] = useState(false);
 
   // Join panel state
   const [partyLookupName, setPartyLookupName] = useState('');
@@ -101,6 +107,49 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
     const id = window.setInterval(loadLobby, 8000);
     return () => clearInterval(id);
   }, []);
+
+  // Poll status every 3s while the free Internet link is starting up so the pill flips to Ready to Share Online automatically
+  useEffect(() => {
+    if (status?.tunnel_url) return;
+    const t = window.setInterval(() => onRefreshStatus(), 3000);
+    return () => clearInterval(t);
+  }, [status?.tunnel_url, onRefreshStatus]);
+
+  // Quietly check for updates once on the host machine
+  useEffect(() => {
+    if (!status?.is_host_machine) return;
+    fetch('/api/update/check')
+      .then((r) => r.json())
+      .then((d) => {
+        if (d.update?.latest_version) setUpdateInfo(d.update);
+      })
+      .catch(() => {});
+  }, [status?.is_host_machine]);
+
+  const applyAppUpdate = async () => {
+    setUpdatingApp(true);
+    setUpdateNotice('Downloading & verifying update…');
+    try {
+      const res = await fetch('/api/update/apply', { method: 'POST' });
+      const d = await res.json();
+      setUpdateNotice(d.message || d.error || 'Update check finished.');
+      if (d.ok) setUpdateInfo(null);
+    } catch {
+      setUpdateNotice('Could not download update right now.');
+    } finally {
+      setUpdatingApp(false);
+    }
+  };
+
+  const quitKinoSync = async () => {
+    setQuitting(true);
+    try {
+      await fetch('/api/shutdown', { method: 'POST' });
+      window.close();
+    } catch {
+      setQuitting(false);
+    }
+  };
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -211,8 +260,54 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
             <button className="btn btn-sm btn-ghost" onClick={() => setShowGuide(true)}>
               <HelpCircle size={14} /> How It Works
             </button>
+            {status?.is_host_machine && (
+              <button
+                className="btn btn-sm btn-ghost"
+                disabled={quitting}
+                onClick={() => void quitKinoSync()}
+                title="Stop KinoSync server and close cleanly"
+              >
+                <Power size={14} /> {quitting ? 'Closing…' : 'Quit'}
+              </button>
+            )}
           </div>
         </header>
+
+        {updateInfo && (
+          <div
+            className="card"
+            style={{
+              padding: '10px 14px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              flexWrap: 'wrap',
+              borderColor: 'var(--border-strong)',
+            }}
+          >
+            <div style={{ fontSize: 13 }}>
+              <strong>KinoSync v{updateInfo.latest_version}</strong> is available.
+            </div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                className="btn btn-sm btn-primary"
+                disabled={updatingApp}
+                onClick={() => void applyAppUpdate()}
+              >
+                <Download size={13} /> {updatingApp ? 'Updating…' : 'Update Now'}
+              </button>
+              <button className="btn btn-sm btn-ghost" onClick={() => setUpdateInfo(null)}>
+                Later
+              </button>
+            </div>
+          </div>
+        )}
+        {updateNotice && (
+          <div className="card" style={{ padding: '9px 14px', fontSize: 12.5, color: '#5cd89b' }}>
+            {updateNotice}
+          </div>
+        )}
 
         {/* Clear Human First Choice: Host vs Join */}
         <section style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>

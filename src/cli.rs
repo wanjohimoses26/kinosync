@@ -9,12 +9,12 @@ use tokio::time::{sleep, Duration};
 pub async fn run_interactive_cli(state: AppState, mode: ShareMode) {
     let lan_ip = discover_lan_ip();
     println!("\n========================================================");
-    println!("  KinoSync v{APP_VERSION} — Watch Party & Virtual Lounge (CLI)");
+    println!("  KinoSync v{APP_VERSION} — Watch Party & Virtual Lounge");
     println!("========================================================");
-    println!("  Local Room : http://127.0.0.1:{}/r/screening", state.port);
-    println!("  Same Wi-Fi : http://{}:{}/r/screening", lan_ip, state.port);
+    println!("  Main App   : http://127.0.0.1:{}/", state.port);
+    println!("  Same Wi-Fi : http://{}:{}/", lan_ip, state.port);
     println!("  Mode       : {:?}", mode);
-    println!("  Commands   : [o] Open Room | [c] Copy Link | [q] QR Code | [r] Rotate Tunnel | [x] Quit");
+    println!("  Commands   : [o] Open App | [c] Copy Link | [q] QR Code | [r] Refresh Link | [x] Quit");
     println!("--------------------------------------------------------\n");
 
     let st_for_watch = state.clone();
@@ -68,10 +68,17 @@ pub async fn run_interactive_cli(state: AppState, mode: ShareMode) {
                 println!("\nShutting down KinoSync cleanly…");
                 break;
             }
+            _ = state.shutdown.notified() => {
+                println!("\nShutting down KinoSync cleanly (requested from app)…");
+                break;
+            }
             cmd_opt = rx.recv() => {
                 let Some(cmd) = cmd_opt else {
-                    // Non-interactive background stdout (e.g. daemonized) -> wait for Ctrl+C
-                    let _ = tokio::signal::ctrl_c().await;
+                    // Non-interactive background launch (e.g. desktop icon) -> wait for Ctrl+C or UI Quit button
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = state.shutdown.notified() => {}
+                    }
                     break;
                 };
                 let slug = state.hub.default_slug.read().await.clone();
