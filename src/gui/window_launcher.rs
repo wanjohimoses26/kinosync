@@ -38,8 +38,27 @@ pub fn open_screening_room_window(url: &str) {
     let _ = open::that(url);
 }
 
-/// Copies text to clipboard reliably across Wayland (Hyprland wl-copy), X11, macOS, and Windows.
+/// Copies text to clipboard reliably and non-blockingly across Wayland (Hyprland wl-copy), X11, macOS, and Windows.
 pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            if let Ok(mut child) = Command::new("wl-copy")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    use std::io::Write;
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                // Do NOT call child.wait() on wl-copy — it forks/stays resident to serve clipboard pastes!
+                return Ok(());
+            }
+        }
+    }
+
     if let Ok(mut cb) = arboard::Clipboard::new() {
         if cb.set_text(text.to_string()).is_ok() {
             return Ok(());
@@ -49,7 +68,6 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         for (bin, args) in [
-            ("wl-copy", &[][..]),
             ("xclip", &["-selection", "clipboard"][..]),
             ("xsel", &["--clipboard", "--input"][..]),
         ] {
@@ -64,9 +82,7 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
                     use std::io::Write;
                     let _ = stdin.write_all(text.as_bytes());
                 }
-                if child.wait().map(|s| s.success()).unwrap_or(false) {
-                    return Ok(());
-                }
+                return Ok(());
             }
         }
     }

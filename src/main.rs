@@ -232,10 +232,10 @@ fn main() {
             .is_ok();
             if alive {
                 let _ = health_url;
-                let room_url = format!("{}/r/{}", existing.local_url, existing.active_room_slug);
-                println!("KinoSync is already running (PID {}). Opening {}", existing.pid, room_url);
+                let lobby_url = format!("{}/", existing.local_url);
+                println!("KinoSync is already running (PID {}). Opening {}", existing.pid, lobby_url);
                 if !args.no_open && has_graphical_display() {
-                    gui::window_launcher::open_screening_room_window(&room_url);
+                    gui::window_launcher::open_screening_room_window(&lobby_url);
                 }
                 return;
             }

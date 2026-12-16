@@ -5,6 +5,14 @@ A line `min_version: X.Y.Z` or `critical: true` inside a release's notes makes t
 
 ## [Unreleased]
 
+## [1.0.4] - 2026-12-16
+
+### Fixed & Polished
+- **Eliminated Desktop GUI Hangs & Typing Lag:** Cached `iced` `svg::Handle` objects for the QR code and app logo so typing into password/input fields no longer re-rasterizes SVGs on every keystroke, moved clipboard (`wl-copy`) and browser/folder launchers off the UI thread so Wayland never blocks, and moved SQLite history polling to `spawn_blocking` on a gentle 3-second tick.
+- **Crisp Input & Password Field Contrast (No More Darkening on Focus):** Lifted input backgrounds above panels (`#1D2028` → `#242833` on focus), sharpened borders and placeholder contrast, and added dark `color-scheme` + Chromium autofill overrides so password and text inputs brighten clearly when focused instead of turning near-black.
+- **Intentional Host Flow (No Surprise Auto-Jump Into Room):** Clicking **Host a Watch Party** now opens the Host setup screen and prepares your free Internet link quietly without hijacking you into a room window until you click **Open Screening Room**.
+- **Time-of-Day Aware Greetings:** Lobby and Desktop welcome headers now track your local clock (**Good morning**, **Good afternoon**, **Good evening**, **Late-night screening**) instead of assuming night time.
+
 ## [1.0.3] - 2026-12-16
 
 ### Fixed & Simplified

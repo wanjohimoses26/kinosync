@@ -34,6 +34,20 @@ interface LobbyViewProps {
 
 const AVATAR_SWATCHES = ['#E5A93C', '#34D399', '#60A5FA', '#F472B6', '#FB923C', '#A78BFA'];
 
+function getTimeContext(): { greeting: string; defaultRoomName: string } {
+  const h = new Date().getHours();
+  if (h >= 5 && h < 12) {
+    return { greeting: 'Good morning — what would you like to watch?', defaultRoomName: 'Morning Screening' };
+  }
+  if (h >= 12 && h < 17) {
+    return { greeting: 'Good afternoon — what would you like to watch?', defaultRoomName: 'Afternoon Cinema' };
+  }
+  if (h >= 17 && h < 21) {
+    return { greeting: 'Good evening — what would you like to watch?', defaultRoomName: 'Evening Screening' };
+  }
+  return { greeting: 'Late-night screening — what would you like to watch?', defaultRoomName: 'Late-Night Cinema' };
+}
+
 export const LobbyView: React.FC<LobbyViewProps> = ({
   status,
   profileName,
@@ -57,7 +71,8 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
   const [joinBusy, setJoinBusy] = useState(false);
 
   // Create room form
-  const [newName, setNewName] = useState('Movie Night');
+  const timeCtx = getTimeContext();
+  const [newName, setNewName] = useState(timeCtx.defaultRoomName);
   const [newCategory, setNewCategory] = useState('Movies');
   const [newEnv, setNewEnv] = useState('cinema');
   const [newVis, setNewVis] = useState<'private' | 'public'>('private');
@@ -203,7 +218,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
         <section style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           <div>
             <h1 style={{ margin: 0, fontSize: 23, fontWeight: 650, letterSpacing: '-0.025em' }}>
-              What would you like to do tonight?
+              {timeCtx.greeting}
             </h1>
             <p style={{ margin: '4px 0 0', fontSize: 13.5, color: 'var(--text-secondary)' }}>
               Choose whether you&apos;re starting a room for your partner/friends or joining someone else&apos;s room.

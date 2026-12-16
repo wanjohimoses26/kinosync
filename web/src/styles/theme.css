@@ -1,14 +1,15 @@
 :root {
-  --bg-canvas: #0b0c0e;
-  --bg-elevated: #111215;
-  --bg-card: #16171c;
-  --bg-hover: #1e2027;
-  --bg-input: #0e0f12;
-  --border-subtle: rgba(255, 255, 255, 0.065);
-  --border-strong: rgba(255, 255, 255, 0.13);
-  --text-primary: #f4f4f6;
-  --text-secondary: #9a9da8;
-  --text-muted: #626570;
+  color-scheme: dark;
+  --bg-canvas: #0d0e11;
+  --bg-elevated: #14161b;
+  --bg-card: #1a1c22;
+  --bg-hover: #23262f;
+  --bg-input: #1d2028;
+  --border-subtle: rgba(255, 255, 255, 0.11);
+  --border-strong: rgba(255, 255, 255, 0.20);
+  --text-primary: #f5f6f8;
+  --text-secondary: #aeb3bf;
+  --text-muted: #848998;
   /* Editorial Cinema Monochrome: crisp alabaster CTA + calm precision accents */
   --accent: #f4f4f6;
   --accent-hover: #ffffff;
@@ -179,21 +180,38 @@ button {
   color: var(--text-primary);
 }
 
-/* Inputs */
+/* Inputs — clearly legible elevated charcoal, brightens subtly on focus (never goes dark!) */
 .input {
   width: 100%;
   background: var(--bg-input);
-  border: 1px solid var(--border-subtle);
+  border: 1px solid rgba(255, 255, 255, 0.17);
   border-radius: var(--radius-sm);
   padding: 8px 11px;
   font-size: 13px;
   color: var(--text-primary);
+  caret-color: var(--text-primary);
   outline: none;
-  transition: border-color 0.15s, background 0.15s;
+  transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+}
+.input::placeholder {
+  color: #8b90a0;
+  opacity: 1;
+}
+.input:hover:not(:disabled) {
+  border-color: rgba(255, 255, 255, 0.28);
+  background: #22252f;
 }
 .input:focus {
-  border-color: rgba(255, 255, 255, 0.28);
-  background: #0a0b0e;
+  border-color: rgba(255, 255, 255, 0.45);
+  background: #242833;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.10);
+}
+.input:-webkit-autofill,
+.input:-webkit-autofill:hover,
+.input:-webkit-autofill:focus {
+  -webkit-text-fill-color: var(--text-primary);
+  -webkit-box-shadow: 0 0 0 1000px #22252f inset;
+  transition: background-color 5000s ease-in-out 0s;
 }
 
 /* Subtle Status Indicators */

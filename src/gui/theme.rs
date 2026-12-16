@@ -2,16 +2,17 @@ use iced::widget::{button, container, text_input};
 use iced::{Background, Border, Color, Shadow, Theme, Vector};
 
 // Editorial Cinema Monochrome — crisp, quiet, native studio aesthetics (Zero AI slop)
-pub const BG_CANVAS: Color = Color::from_rgb(0.043, 0.047, 0.055); // #0B0C0E
-pub const BG_PANEL: Color = Color::from_rgb(0.067, 0.071, 0.082); // #111215
-pub const BG_CARD: Color = Color::from_rgb(0.086, 0.090, 0.110); // #16171C
-pub const BG_HOVER: Color = Color::from_rgb(0.118, 0.125, 0.153); // #1E2027
-pub const BG_INPUT: Color = Color::from_rgb(0.055, 0.059, 0.071); // #0E0F12
-pub const BORDER_SUBTLE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.07);
-pub const BORDER_STRONG: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.14);
-pub const TEXT_PRIMARY: Color = Color::from_rgb(0.957, 0.957, 0.965); // #F4F4F6
-pub const TEXT_SECONDARY: Color = Color::from_rgb(0.604, 0.616, 0.659); // #9A9DA8
-pub const TEXT_MUTED: Color = Color::from_rgb(0.384, 0.396, 0.439); // #626570
+pub const BG_CANVAS: Color = Color::from_rgb(0.051, 0.055, 0.067); // #0D0E11
+pub const BG_PANEL: Color = Color::from_rgb(0.082, 0.086, 0.106); // #15161B
+pub const BG_CARD: Color = Color::from_rgb(0.106, 0.114, 0.137); // #1B1D23
+pub const BG_HOVER: Color = Color::from_rgb(0.145, 0.153, 0.188); // #252730
+pub const BG_INPUT: Color = Color::from_rgb(0.114, 0.122, 0.149); // #1D1F26 (distinct elevated charcoal)
+pub const BG_INPUT_FOCUSED: Color = Color::from_rgb(0.141, 0.153, 0.188); // #242730 (brightens on focus)
+pub const BORDER_SUBTLE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.11);
+pub const BORDER_STRONG: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.20);
+pub const TEXT_PRIMARY: Color = Color::from_rgb(0.961, 0.965, 0.973); // #F5F6F8
+pub const TEXT_SECONDARY: Color = Color::from_rgb(0.686, 0.706, 0.753); // #AFB4C0
+pub const TEXT_MUTED: Color = Color::from_rgb(0.545, 0.569, 0.624); // #8B919F
 pub const ACCENT_GOLD: Color = Color::from_rgb(0.957, 0.957, 0.965); // Crisp Alabaster Primary CTA
 pub const ACCENT_GOLD_HOVER: Color = Color::from_rgb(1.0, 1.0, 1.0);
 pub const ACCENT_INK: Color = Color::from_rgb(0.043, 0.047, 0.055);
@@ -181,12 +182,14 @@ pub fn danger_btn(_t: &Theme, status: button::Status) -> button::Style {
 }
 
 pub fn dark_input(_t: &Theme, status: text_input::Status) -> text_input::Style {
-    let border = match status {
-        text_input::Status::Focused => Color::from_rgba(1.0, 1.0, 1.0, 0.3),
-        _ => BORDER_SUBTLE,
+    let (bg, border) = match status {
+        text_input::Status::Focused => (BG_INPUT_FOCUSED, Color::from_rgba(1.0, 1.0, 1.0, 0.46)),
+        text_input::Status::Hovered => (BG_INPUT_FOCUSED, Color::from_rgba(1.0, 1.0, 1.0, 0.28)),
+        text_input::Status::Disabled => (BG_PANEL, BORDER_SUBTLE),
+        text_input::Status::Active => (BG_INPUT, Color::from_rgba(1.0, 1.0, 1.0, 0.18)),
     };
     text_input::Style {
-        background: Background::Color(BG_INPUT),
+        background: Background::Color(bg),
         border: Border {
             color: border,
             width: 1.0,
@@ -195,6 +198,6 @@ pub fn dark_input(_t: &Theme, status: text_input::Status) -> text_input::Style {
         icon: TEXT_SECONDARY,
         placeholder: TEXT_MUTED,
         value: TEXT_PRIMARY,
-        selection: Color::from_rgba(1.0, 1.0, 1.0, 0.22),
+        selection: Color::from_rgba(0.95, 0.96, 0.98, 0.28),
     }
 }

@@ -126,9 +126,21 @@ pub struct KinoSyncGui {
     // Updater
     available_update: Option<UpdateInfo>,
     updating: bool,
-    // Cached QR handle so we never re-render QR every frame
+    // Cached SVG handles (reusing the same Handle preserves iced's raster cache across frames/keystrokes!)
+    logo_handle: svg::Handle,
     qr_cached_url: String,
-    qr_svg_bytes: Vec<u8>,
+    qr_handle: svg::Handle,
+    tick_counter: u64,
+}
+
+fn time_of_day_greeting() -> (&'static str, &'static str) {
+    use chrono::Timelike;
+    match chrono::Local::now().hour() {
+        5..=11 => ("Good morning — how are you watching?", "Start Hosting"),
+        12..=16 => ("Good afternoon — how are you watching?", "Start Hosting"),
+        17..=20 => ("Good evening — how are you watching?", "Start Hosting"),
+        _ => ("Late-night screening — how are you watching?", "Start Hosting"),
+    }
 }
 
 impl KinoSyncGui {
@@ -173,26 +185,35 @@ impl KinoSyncGui {
             named_url: cfg.named_tunnel_url,
             available_update: None,
             updating: false,
+            logo_handle: svg::Handle::from_memory(LOGO_SVG),
             qr_cached_url: initial_url,
-            qr_svg_bytes: qr_bytes,
+            qr_handle: svg::Handle::from_memory(qr_bytes),
+            tick_counter: 0,
         };
 
         let check_task = Task::perform(
             async { updater::check_for_update().await.ok().flatten() },
             Message::UpdateChecked,
         );
-        let poll_task = Self::poll_task(state);
+        let poll_task = Self::poll_task(state, true);
         (gui, Task::batch([poll_task, check_task]))
     }
 
-    fn poll_task(state: AppState) -> Task<Message> {
+    fn poll_task(state: AppState, include_history: bool) -> Task<Message> {
         Task::perform(
             async move {
                 let tunnel_status = state.tunnel.current_status();
                 let tunnel_url = state.tunnel.current_url();
                 let default_slug = state.hub.default_slug.read().await.clone();
                 let viewers = state.hub.connected_viewer_names().await;
-                let history = state.hub.db.list_watch_history(20).unwrap_or_default();
+                let history = if include_history {
+                    let db = state.hub.db.clone();
+                    tokio::task::spawn_blocking(move || db.list_watch_history(20).unwrap_or_default())
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 let rendezvous = state.rendezvous.status().await;
                 PolledSnapshot {
                     tunnel_status,
@@ -217,7 +238,7 @@ impl KinoSyncGui {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        iced::time::every(Duration::from_millis(1200)).map(|_| Message::Tick)
+        iced::time::every(Duration::from_millis(3000)).map(|_| Message::Tick)
     }
 
     fn active_invite_url(&self) -> String {
@@ -243,20 +264,26 @@ impl KinoSyncGui {
         if url != self.qr_cached_url {
             if let Ok(s) = qr::generate_svg(&url) {
                 self.qr_cached_url = url;
-                self.qr_svg_bytes = s.into_bytes();
+                self.qr_handle = svg::Handle::from_memory(s.into_bytes());
             }
         }
     }
 
     pub fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
-            Message::Tick => return Self::poll_task(self.state.clone()),
+            Message::Tick => {
+                self.tick_counter = self.tick_counter.wrapping_add(1);
+                let fetch_hist = self.tab == GuiTab::Vault || self.tick_counter % 5 == 0;
+                return Self::poll_task(self.state.clone(), fetch_hist);
+            }
             Message::StatePolled(snap) => {
                 self.tunnel_status = snap.tunnel_status;
                 self.tunnel_url = snap.tunnel_url;
                 self.default_slug = snap.default_slug;
                 self.viewers = snap.viewers;
-                self.history = snap.history;
+                if !snap.history.is_empty() || self.tab == GuiTab::Vault {
+                    self.history = snap.history;
+                }
                 self.rendezvous_status = snap.rendezvous;
                 self.rss_mb = snap.rss_mb;
                 if self.copied_flash > 0 {
@@ -299,13 +326,10 @@ impl KinoSyncGui {
                 let st = self.state.clone();
                 let tok = self.named_token.clone();
                 let url = self.named_url.clone();
-                let local_url = self.local_room_url();
-                self.feedback = "Starting your Watch Party room & free Internet link…".to_string();
+                // Take the user cleanly to the Host setup screen first — only open the Screening Room
+                // window when THEY click "Open Screening Room" (never hijack them into a room unasked!).
+                self.feedback = "Setting up your free Internet link — click Open Screening Room whenever you're ready!".to_string();
                 self.feedback_is_error = false;
-                if !self.room_window_opened {
-                    self.room_window_opened = true;
-                    open_screening_room_window(&local_url);
-                }
                 return Task::perform(
                     async move {
                         if matches!(
@@ -398,14 +422,18 @@ impl KinoSyncGui {
                 );
             }
             Message::OpenScreeningRoom => {
-                open_screening_room_window(&self.local_room_url());
+                let url = self.local_room_url();
+                std::thread::spawn(move || open_screening_room_window(&url));
                 self.feedback = "Opened Screening Room window.".to_string();
                 self.feedback_is_error = false;
             }
             Message::OpenMoviesFolder => {
                 let dir = crate::config::movies_library_dir();
-                let _ = open::that(&dir);
-                self.feedback = format!("Opened Movies Folder: {}", dir.display());
+                let label = dir.display().to_string();
+                std::thread::spawn(move || {
+                    let _ = open::that(&dir);
+                });
+                self.feedback = format!("Opened Movies Folder: {label}");
                 self.feedback_is_error = false;
             }
             Message::PickMovieFile => {
@@ -464,17 +492,12 @@ impl KinoSyncGui {
             },
             Message::CopyInviteLink => {
                 let url = self.active_invite_url();
-                match copy_to_clipboard(&url) {
-                    Ok(()) => {
-                        self.copied_flash = 3;
-                        self.feedback = "✓ Invite link copied to clipboard!".to_string();
-                        self.feedback_is_error = false;
-                    }
-                    Err(e) => {
-                        self.feedback = e;
-                        self.feedback_is_error = true;
-                    }
-                }
+                std::thread::spawn(move || {
+                    let _ = copy_to_clipboard(&url);
+                });
+                self.copied_flash = 2;
+                self.feedback = "✓ Invite link copied to clipboard!".to_string();
+                self.feedback_is_error = false;
             }
             Message::CopyInviteMessage => {
                 let url = self.active_invite_url();
@@ -491,16 +514,11 @@ impl KinoSyncGui {
                 let body = format!(
                     "Join my KinoSync Watch Party:\n{url}{pin_note}{party_note}"
                 );
-                match copy_to_clipboard(&body) {
-                    Ok(()) => {
-                        self.feedback = "Ready-to-send invite message copied!".to_string();
-                        self.feedback_is_error = false;
-                    }
-                    Err(e) => {
-                        self.feedback = e;
-                        self.feedback_is_error = true;
-                    }
-                }
+                std::thread::spawn(move || {
+                    let _ = copy_to_clipboard(&body);
+                });
+                self.feedback = "Ready-to-send invite message copied!".to_string();
+                self.feedback_is_error = false;
             }
             Message::SaveQrCode => {
                 let url = self.active_invite_url();
@@ -648,7 +666,8 @@ impl KinoSyncGui {
             Message::JoinManualUrlChanged(v) => self.join_manual_url = v,
             Message::FindAndJoinParty => {
                 if self.join_manual_url.trim().starts_with("http") {
-                    open_screening_room_window(self.join_manual_url.trim());
+                    let u = self.join_manual_url.trim().to_string();
+                    std::thread::spawn(move || open_screening_room_window(&u));
                     self.feedback = "Opened manual party link!".to_string();
                     self.feedback_is_error = false;
                     return Task::none();
@@ -675,8 +694,9 @@ impl KinoSyncGui {
                 self.join_busy = false;
                 match res {
                     Ok(url) => {
-                        open_screening_room_window(&url);
-                        self.feedback = format!("Found partner's party! Opened {url}");
+                        let open_u = url.clone();
+                        std::thread::spawn(move || open_screening_room_window(&open_u));
+                        self.feedback = format!("Found friend's party! Opened {url}");
                         self.feedback_is_error = false;
                     }
                     Err(e) => {
@@ -850,8 +870,8 @@ impl KinoSyncGui {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        // Header Bar
-        let logo = svg(svg::Handle::from_memory(LOGO_SVG)).width(34).height(34);
+        // Header Bar (reuse cached logo_handle so iced never re-rasterizes SVG every frame)
+        let logo = svg(self.logo_handle.clone()).width(34).height(34);
         let (status_label, status_color) = match &self.tunnel_status {
             TunnelStatus::Ready { .. } => ("Internet Link Live".to_string(), theme::OK_EMERALD),
             TunnelStatus::VerifyingDns { .. } => ("Verifying DNS…".to_string(), theme::ACCENT_GOLD),
@@ -998,6 +1018,7 @@ impl KinoSyncGui {
     }
 
     fn view_welcome_tab(&self) -> Element<'_, Message> {
+        let (greeting_title, host_cta) = time_of_day_greeting();
         let host_card = container(
             column![
                 text("Host a Watch Party").size(17).color(theme::TEXT_PRIMARY),
@@ -1005,7 +1026,7 @@ impl KinoSyncGui {
                     .size(12.5)
                     .color(theme::TEXT_SECONDARY),
                 Space::with_height(8),
-                button(text("Start Hosting Tonight").size(13.5))
+                button(text(host_cta).size(13.5))
                     .padding([10, 18])
                     .style(theme::primary_btn)
                     .on_press(Message::ChooseHostRole),
@@ -1059,7 +1080,7 @@ impl KinoSyncGui {
 
         column![
             column![
-                text("How are you watching tonight?").size(22).color(theme::TEXT_PRIMARY),
+                text(greeting_title).size(22).color(theme::TEXT_PRIMARY),
                 text("Pick Host if you're creating the room, or Join if your friend invited you.")
                     .size(13)
                     .color(theme::TEXT_SECONDARY),
@@ -1137,8 +1158,8 @@ impl KinoSyncGui {
         .padding(16)
         .style(theme::panel_box);
 
-        // Card 2: Invite & QR Code
-        let qr_widget = svg(svg::Handle::from_memory(self.qr_svg_bytes.clone()))
+        // Card 2: Invite & QR Code (reuse cached qr_handle — zero CPU raster lag on keystrokes!)
+        let qr_widget = svg(self.qr_handle.clone())
             .width(142)
             .height(142);
 
