@@ -157,7 +157,11 @@ async fn api_status(
     let lan_ip = discover_lan_ip();
     let default_slug = state.hub.default_slug.read().await.clone();
     let tunnel_status = state.tunnel.current_status();
-    let tunnel_url = state.tunnel.current_url();
+    let tunnel_url = if !cfg.custom_public_url.trim().is_empty() {
+        Some(cfg.custom_public_url.trim().trim_end_matches('/').to_string())
+    } else {
+        state.tunnel.current_url()
+    };
     let viewers = state.hub.total_connected_viewers().await;
     let is_host_machine = is_local_request(&headers, addr);
 

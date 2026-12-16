@@ -5,6 +5,14 @@ A line `min_version: X.Y.Z` or `critical: true` inside a release's notes makes t
 
 ## [Unreleased]
 
+## [1.0.7] - 2026-12-16
+
+### First-Class Remote Server / VPS Hosting
+- **Dedicated `kinosync serve` Subcommand:** Run headless 24/7 servers cleanly with `--port`, `--public-url`, `--no-tunnel`, `--token`, `--party`/`--pass` (auto-publishes Easy Party Code on boot), and `--pin`.
+- **Built-In `systemd` Service Manager (`kinosync service ...`):** One-command `install`, `status`, `logs -f`, `restart`, `start`, `stop`, and `uninstall` — auto-detecting root vs. user `systemd` + linger.
+- **1-Command Reverse-Proxy Configs (`kinosync proxy-config caddy|nginx <domain>`):** Prints copy-paste HTTPS + WebSocket + unlimited-upload Caddy and Nginx configs.
+- **One-Line VPS Installer + Docker Support:** Added `installers/install-server.sh`, `Dockerfile`, `docker-compose.yml`, and updated `README.md` with clear copy-paste install & management commands for both Desktop and Remote Servers.
+
 ## [1.0.6] - 2026-12-16
 
 ### Fixed Remote Guest Loading Hang!

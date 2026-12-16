@@ -77,6 +77,45 @@ struct Args {
 
 #[derive(Subcommand, Debug)]
 enum SubCmd {
+    /// Run KinoSync as a headless 24/7 remote server (VPS / Docker / SSH)
+    Serve {
+        /// Port to bind on 0.0.0.0 (default: 4280)
+        #[arg(long, default_value_t = 4280)]
+        port: u16,
+        /// Your server's public HTTPS URL (e.g. https://watch.yourdomain.com) when behind Caddy/Nginx
+        #[arg(long)]
+        public_url: Option<String>,
+        /// Disable built-in Cloudflare/Serveo tunnel (recommended when using Caddy/Nginx or public IP)
+        #[arg(long, alias = "offline")]
+        no_tunnel: bool,
+        /// Optional Cloudflare Named Tunnel token for a permanent domain
+        #[arg(long)]
+        token: Option<String>,
+        /// Optional Easy Party Code name to publish automatically on boot
+        #[arg(long)]
+        party: Option<String>,
+        /// Shared passphrase paired with --party
+        #[arg(long)]
+        pass: Option<String>,
+        /// Optional default Room PIN / password
+        #[arg(long)]
+        pin: Option<String>,
+    },
+    /// Install & manage KinoSync as a 24/7 Linux systemd background service
+    Service {
+        #[command(subcommand)]
+        action: ServiceCmd,
+    },
+    /// Print a ready-to-use Caddy or Nginx HTTPS reverse-proxy config for your VPS domain
+    ProxyConfig {
+        /// Reverse proxy type: caddy or nginx
+        kind: String,
+        /// Your domain name (e.g. watch.yourdomain.com)
+        domain: String,
+        /// Local KinoSync port (default: 4280)
+        #[arg(long, default_value_t = 4280)]
+        port: u16,
+    },
     /// Print and copy the active Watch Party invite link
     Link,
     /// Show status of a running KinoSync instance
@@ -87,6 +126,43 @@ enum SubCmd {
     Update,
     /// Roll back to the previous verified backup binary
     Rollback,
+}
+
+#[derive(Subcommand, Debug)]
+enum ServiceCmd {
+    /// Install, enable, and start KinoSync as a systemd background service
+    Install {
+        #[arg(long, default_value_t = 4280)]
+        port: u16,
+        #[arg(long)]
+        public_url: Option<String>,
+        #[arg(long, alias = "offline")]
+        no_tunnel: bool,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        party: Option<String>,
+        #[arg(long)]
+        pass: Option<String>,
+        #[arg(long)]
+        pin: Option<String>,
+    },
+    /// Show systemd service status
+    Status,
+    /// View systemd service logs
+    Logs {
+        /// Stream live logs (Ctrl+C to exit)
+        #[arg(short, long)]
+        follow: bool,
+    },
+    /// Restart the systemd service
+    Restart,
+    /// Start the systemd service
+    Start,
+    /// Stop the systemd service
+    Stop,
+    /// Disable and remove the systemd service
+    Uninstall,
 }
 
 fn has_graphical_display() -> bool {
@@ -161,8 +237,85 @@ fn main() {
         return;
     }
 
+    let mut serve_opts: Option<(
+        u16,
+        Option<String>,
+        bool,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = None;
+
     if let Some(sub) = args.command {
         match sub {
+            SubCmd::Serve {
+                port,
+                public_url,
+                no_tunnel,
+                token,
+                party,
+                pass,
+                pin,
+            } => {
+                serve_opts = Some((port, public_url, no_tunnel, token, party, pass, pin));
+            }
+            SubCmd::Service { action } => match action {
+                ServiceCmd::Install {
+                    port,
+                    public_url,
+                    no_tunnel,
+                    token,
+                    party,
+                    pass,
+                    pin,
+                } => {
+                    let opts = installer::ServiceInstallOpts {
+                        port,
+                        public_url,
+                        no_tunnel,
+                        token,
+                        party,
+                        pass,
+                        pin,
+                    };
+                    match installer::install_systemd_service(&opts) {
+                        Ok(lines) => {
+                            for l in lines {
+                                println!("  {l}");
+                            }
+                            println!("\nManage anytime with:");
+                            println!("  kinosync service status");
+                            println!("  kinosync service logs -f");
+                            println!("  kinosync link");
+                            println!("  kinosync update && kinosync service restart");
+                            return;
+                        }
+                        Err(e) => {
+                            eprintln!("Service install failed: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                ServiceCmd::Status => std::process::exit(installer::manage_systemd_service("status", false)),
+                ServiceCmd::Logs { follow } => std::process::exit(installer::manage_systemd_service("logs", follow)),
+                ServiceCmd::Restart => std::process::exit(installer::manage_systemd_service("restart", false)),
+                ServiceCmd::Start => std::process::exit(installer::manage_systemd_service("start", false)),
+                ServiceCmd::Stop => std::process::exit(installer::manage_systemd_service("stop", false)),
+                ServiceCmd::Uninstall => std::process::exit(installer::manage_systemd_service("uninstall", false)),
+            },
+            SubCmd::ProxyConfig { kind, domain, port } => {
+                match installer::render_proxy_config(&kind, &domain, port) {
+                    Ok(snippet) => {
+                        println!("{snippet}");
+                        return;
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
             SubCmd::Link => std::process::exit(cli::print_active_link()),
             SubCmd::Status => std::process::exit(cli::print_running_status()),
             SubCmd::Stop => std::process::exit(cli::stop_running_instance()),
@@ -210,11 +363,11 @@ fn main() {
         }
     }
 
+    let is_headless_serve = serve_opts.is_some();
     let mut cfg = AppConfig::load();
-    // Always default to Internet + Local Wi-Fi unless --offline was explicitly requested on this launch
-    // so users can never get accidentally stuck in Offline mode from an earlier run.
-    let bind_port = args.port.unwrap_or(cfg.port);
-    let runtime_share_mode = if args.offline {
+    // Always default to Internet + Local Wi-Fi unless --offline / --no-tunnel was requested on this launch
+    let mut bind_port = args.port.unwrap_or(cfg.port);
+    let mut runtime_share_mode = if args.offline {
         ShareMode::Offline
     } else {
         cfg.share_mode = ShareMode::Internet;
@@ -224,9 +377,37 @@ fn main() {
         cfg.named_tunnel_token = tok;
     }
 
-    // Single-instance check: if KinoSync is already running on this computer,
-    // never spawn a duplicate server or second browser tab!
-    if args.port.is_none() {
+    if let Some((s_port, s_pub, s_no_tunnel, s_tok, s_party, s_pass, s_pin)) = serve_opts {
+        bind_port = s_port;
+        if let Some(u) = s_pub {
+            let clean = u.trim().trim_end_matches('/').to_string();
+            if !clean.is_empty() {
+                cfg.custom_public_url = clean;
+            }
+        }
+        if s_no_tunnel || !cfg.custom_public_url.trim().is_empty() {
+            runtime_share_mode = ShareMode::Offline;
+        }
+        if let Some(t) = s_tok {
+            if !t.trim().is_empty() {
+                cfg.named_tunnel_token = t.trim().to_string();
+                runtime_share_mode = ShareMode::Internet;
+            }
+        }
+        if let (Some(pn), Some(pp)) = (s_party, s_pass) {
+            if !pn.trim().is_empty() && !pp.trim().is_empty() {
+                cfg.party_name = pn.trim().to_string();
+                cfg.party_passphrase = pp;
+                cfg.rendezvous_enabled = true;
+            }
+        }
+        if let Some(pin) = s_pin {
+            cfg.room_pin = pin.trim().to_string();
+        }
+    }
+
+    // Single-instance check (skipped in explicit `serve` or custom `--port` mode)
+    if !is_headless_serve && args.port.is_none() {
         if let Some(existing) = config::read_runtime_state() {
             let health_url = format!("{}/api/health", existing.local_url);
             let alive = std::net::TcpStream::connect_timeout(
@@ -357,25 +538,62 @@ fn main() {
         });
 
         // Write initial runtime state immediately for `kinosync status` & `kinosync link`
+        let initial_public = if !cfg.custom_public_url.trim().is_empty() {
+            Some(cfg.custom_public_url.trim().trim_end_matches('/').to_string())
+        } else {
+            None
+        };
         write_runtime_state(&RuntimeStateSnapshot {
             pid: std::process::id(),
             port,
             local_url: format!("http://127.0.0.1:{port}"),
             lan_url: format!("http://{}:{port}", discover_lan_ip()),
-            tunnel_url: None,
+            tunnel_url: initial_public.clone(),
             active_room_slug: "screening".to_string(),
             viewers_count: 0,
             updated_at: chrono::Utc::now().timestamp(),
         });
 
+        // If a VPS custom public URL + Easy Party Code are configured on boot, publish immediately!
+        if let Some(pub_base) = initial_public {
+            if cfg.rendezvous_enabled
+                && !cfg.party_name.trim().is_empty()
+                && !cfg.party_passphrase.trim().is_empty()
+            {
+                let pub_state = state.clone();
+                let cfg_boot = cfg.clone();
+                tokio::spawn(async move {
+                    let slug = pub_state.hub.default_slug.read().await.clone();
+                    let full_url = format!("{}/r/{}", pub_base, slug);
+                    let lan_url = Some(format!("http://{}:{}/r/{}", discover_lan_ip(), pub_state.port, slug));
+                    let st = pub_state
+                        .rendezvous
+                        .publish_if_changed(
+                            &cfg_boot.party_name,
+                            &cfg_boot.party_passphrase,
+                            &cfg_boot.rendezvous_relay_url,
+                            &cfg_boot.rendezvous_backup_relay_url,
+                            &full_url,
+                            lan_url,
+                            &slug,
+                            &cfg_boot.default_room_name,
+                            !cfg_boot.room_pin.trim().is_empty(),
+                            true,
+                        )
+                        .await;
+                    println!("  [party-code] {}", st.message);
+                });
+            }
+        }
+
         (port, state)
     });
 
     // By default, open JUST ONE clean KinoSync Main App window (no duplicate Control Center window!).
-    // Users who explicitly want the legacy Control Center can pass `kinosync --control-center`.
-    let use_control_center = args.control_center && !args.cli && has_graphical_display();
+    // In `kinosync serve` (headless VPS/Docker) or `--cli`/`--no-open`, never open any window.
+    let use_control_center = !is_headless_serve && args.control_center && !args.cli && has_graphical_display();
 
-    if !use_control_center && cfg.auto_open_room && !args.no_open && has_graphical_display() {
+    if !is_headless_serve && !use_control_center && cfg.auto_open_room && !args.no_open && has_graphical_display() {
         let open_url = format!("http://127.0.0.1:{bound_port}/");
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(350));

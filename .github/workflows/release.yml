@@ -99,6 +99,7 @@ jobs:
       - name: Copy installers into release assets
         run: |
           cp installers/install.sh dist-assets/install.sh
+          cp installers/install-server.sh dist-assets/install-server.sh
           cp installers/install.ps1 dist-assets/install.ps1
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

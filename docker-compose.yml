@@ -1,0 +1,16 @@
+services:
+  kinosync:
+    build: .
+    container_name: kinosync
+    restart: unless-stopped
+    ports:
+      - "4280:4280"
+    volumes:
+      - kinosync_data:/root/.kinosync
+    # For a free public HTTPS link out of the box, keep the default command.
+    # If putting behind Caddy/Nginx with your own domain, swap to:
+    # command: ["serve", "--port", "4280", "--no-tunnel", "--public-url", "https://watch.yourdomain.com"]
+    command: ["serve", "--port", "4280"]
+
+volumes:
+  kinosync_data:

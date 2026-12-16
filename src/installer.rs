@@ -107,3 +107,220 @@ pub fn installed_binary_path() -> PathBuf {
         data_dir().join("kinosync")
     }
 }
+
+#[derive(Debug, Clone)]
+pub struct ServiceInstallOpts {
+    pub port: u16,
+    pub public_url: Option<String>,
+    pub no_tunnel: bool,
+    pub token: Option<String>,
+    pub party: Option<String>,
+    pub pass: Option<String>,
+    pub pin: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+fn is_root_user() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("Uid:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .map(|uid| uid == "0")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn shell_quote_systemd(arg: &str) -> String {
+    let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+#[cfg(target_os = "linux")]
+pub fn install_systemd_service(opts: &ServiceInstallOpts) -> Result<Vec<String>, String> {
+    use std::process::Command;
+
+    let mut report = install_shortcuts(false)?;
+    let bin_path = installed_binary_path();
+    let root = is_root_user();
+
+    let mut exec_parts = vec![
+        shell_quote_systemd(&bin_path.display().to_string()),
+        "serve".to_string(),
+        "--port".to_string(),
+        opts.port.to_string(),
+    ];
+    if opts.no_tunnel {
+        exec_parts.push("--no-tunnel".to_string());
+    }
+    if let Some(ref u) = opts.public_url {
+        if !u.trim().is_empty() {
+            exec_parts.push("--public-url".to_string());
+            exec_parts.push(shell_quote_systemd(u.trim()));
+        }
+    }
+    if let Some(ref tok) = opts.token {
+        if !tok.trim().is_empty() {
+            exec_parts.push("--token".to_string());
+            exec_parts.push(shell_quote_systemd(tok.trim()));
+        }
+    }
+    if let Some(ref party) = opts.party {
+        if !party.trim().is_empty() {
+            exec_parts.push("--party".to_string());
+            exec_parts.push(shell_quote_systemd(party.trim()));
+        }
+    }
+    if let Some(ref pass) = opts.pass {
+        if !pass.trim().is_empty() {
+            exec_parts.push("--pass".to_string());
+            exec_parts.push(shell_quote_systemd(pass.trim()));
+        }
+    }
+    if let Some(ref pin) = opts.pin {
+        if !pin.trim().is_empty() {
+            exec_parts.push("--pin".to_string());
+            exec_parts.push(shell_quote_systemd(pin.trim()));
+        }
+    }
+
+    let exec_start = exec_parts.join(" ");
+    let wanted_by = if root { "multi-user.target" } else { "default.target" };
+    let unit = format!(
+        "[Unit]\nDescription=KinoSync Watch Party & Virtual Screening Room Server\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStart={exec_start}\nRestart=always\nRestartSec=3\nLimitNOFILE=65535\nEnvironment=RUST_LOG=info\n\n[Install]\nWantedBy={wanted_by}\n"
+    );
+
+    let unit_path = if root {
+        PathBuf::from("/etc/systemd/system/kinosync.service")
+    } else {
+        let home = dirs::home_dir().ok_or_else(|| "Cannot determine HOME directory".to_string())?;
+        let dir = home.join(".config/systemd/user");
+        fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+        dir.join("kinosync.service")
+    };
+
+    fs::write(&unit_path, unit)
+        .map_err(|e| format!("Failed writing {}: {e}", unit_path.display()))?;
+    report.push(format!("Wrote systemd service: {}", unit_path.display()));
+
+    let sc_args: &[&str] = if root { &[] } else { &["--user"] };
+    let _ = Command::new("systemctl").args(sc_args).arg("daemon-reload").status();
+    let en = Command::new("systemctl")
+        .args(sc_args)
+        .args(["enable", "--now", "kinosync.service"])
+        .status()
+        .map_err(|e| format!("Failed running systemctl: {e}"))?;
+    if !en.success() {
+        return Err(
+            "systemctl enable --now failed. On headless non-root sessions, run `sudo loginctl enable-linger $USER` or run with `sudo`."
+                .to_string(),
+        );
+    }
+
+    if !root {
+        if let Ok(user) = std::env::var("USER") {
+            let _ = Command::new("loginctl").args(["enable-linger", &user]).status();
+        }
+    }
+
+    report.push(format!(
+        "Service active & enabled on boot ({} systemd)",
+        if root { "system" } else { "user" }
+    ));
+    Ok(report)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn install_systemd_service(_opts: &ServiceInstallOpts) -> Result<Vec<String>, String> {
+    Err("systemd service management is supported on Linux servers. On macOS/Windows, run `kinosync serve` directly.".to_string())
+}
+
+#[cfg(target_os = "linux")]
+pub fn manage_systemd_service(action: &str, follow: bool) -> i32 {
+    use std::process::Command;
+
+    let root = is_root_user() || PathBuf::from("/etc/systemd/system/kinosync.service").exists();
+    let sc_prefix: Vec<&str> = if root { vec![] } else { vec!["--user"] };
+
+    match action {
+        "status" => {
+            let mut cmd = Command::new("systemctl");
+            cmd.args(&sc_prefix).args(["status", "kinosync.service", "--no-pager"]);
+            cmd.status().map(|s| s.code().unwrap_or(0)).unwrap_or(1)
+        }
+        "restart" | "start" | "stop" => {
+            let mut cmd = Command::new("systemctl");
+            cmd.args(&sc_prefix).args([action, "kinosync.service"]);
+            let code = cmd.status().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
+            if code == 0 {
+                println!("KinoSync service {action}ed cleanly.");
+            }
+            code
+        }
+        "logs" => {
+            let mut cmd = Command::new("journalctl");
+            if !root {
+                cmd.arg("--user");
+            }
+            cmd.args(["-u", "kinosync.service", "-n", "60"]);
+            if follow {
+                cmd.arg("-f");
+            } else {
+                cmd.arg("--no-pager");
+            }
+            cmd.status().map(|s| s.code().unwrap_or(0)).unwrap_or(1)
+        }
+        "uninstall" => {
+            let _ = Command::new("systemctl")
+                .args(&sc_prefix)
+                .args(["disable", "--now", "kinosync.service"])
+                .status();
+            let unit_path = if root {
+                PathBuf::from("/etc/systemd/system/kinosync.service")
+            } else {
+                dirs::home_dir()
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join(".config/systemd/user/kinosync.service")
+            };
+            if unit_path.exists() {
+                let _ = fs::remove_file(&unit_path);
+                println!("Removed {}", unit_path.display());
+            }
+            let _ = Command::new("systemctl").args(&sc_prefix).arg("daemon-reload").status();
+            println!("KinoSync systemd service removed.");
+            0
+        }
+        _ => {
+            eprintln!("Unknown service action: {action}");
+            1
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn manage_systemd_service(_action: &str, _follow: bool) -> i32 {
+    eprintln!("systemd service management is available on Linux servers.");
+    1
+}
+
+pub fn render_proxy_config(kind: &str, domain: &str, port: u16) -> Result<String, String> {
+    let clean_domain = domain
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    if clean_domain.is_empty() {
+        return Err("Provide a domain name, e.g. `kinosync proxy-config caddy watch.yourdomain.com`".to_string());
+    }
+    match kind.to_lowercase().as_str() {
+        "caddy" => Ok(format!(
+            "# Save to /etc/caddy/Caddyfile and run `sudo systemctl reload caddy`\n{clean_domain} {{\n    reverse_proxy 127.0.0.1:{port} {{\n        flush_interval -1\n    }}\n}}\n"
+        )),
+        "nginx" => Ok(format!(
+            "# Save to /etc/nginx/sites-available/kinosync and enable HTTPS with `sudo certbot --nginx -d {clean_domain}`\nserver {{\n    listen 80;\n    server_name {clean_domain};\n\n    client_max_body_size 0;\n    proxy_buffering off;\n    proxy_request_buffering off;\n\n    location / {{\n        proxy_pass http://127.0.0.1:{port};\n        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection \"upgrade\";\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto $scheme;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n    }}\n}}\n"
+        )),
+        _ => Err("Supported proxy types: `caddy` or `nginx`".to_string()),
+    }
+}

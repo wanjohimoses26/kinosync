@@ -2,56 +2,111 @@
 
 **Virtual Screening Room, Kosmi-Style Hangout Lounge & Zero-Loss Dual-Local Movie Sync**
 
-Watch movies already downloaded on both your computer and your partner's computer in **100% original 4K quality with zero video upload**, or hang out in customizable virtual rooms with **Shared Virtual Browser**, **Voice/Video Seats with Spatial Audio**, **Uncapped 4K60 Screen Share**, **IPTV**, **YouTube/DJ Queue**, **Whiteboard**, and **Automatic Resume** — powered by a **~25 MB RAM Native Desktop GUI** and resilient **Cloudflare Tunnel + Direct WebRTC P2P Failover**.
+Watch movies already downloaded on both your computer and your friend's computer in **100% original 4K quality with zero video upload**, or hang out in virtual rooms with **YouTube/Twitch/Vimeo Sync**, **Shared Virtual Browser**, **Voice/Video Seats with Spatial Audio**, **Uncapped 4K60 Screen Share**, **IPTV**, **Whiteboard**, **Pre-Watch Movie Transfer**, and **Automatic Resume** — all inside a single **~13 MB standalone binary** (~12–20 MB RAM).
 
 ---
 
-## One-Line Install (No Node.js or Python Required!)
+## Quick Install
 
-Paste one command for your operating system:
+### Desktop / Laptop (Personal Use)
 
-- **Linux (Ubuntu / Debian / Mint / Pop!_OS / Fedora / Arch / openSUSE) & macOS:**
+- **Linux (Ubuntu, Debian, Mint, Pop!\_OS, Fedora, Arch, openSUSE) & macOS:**
   ```bash
-  curl -fsSL https://github.com/wanjohimoses26/kinosync/releases/latest/download/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/wanjohimoses26/kinosync/main/installers/install.sh | bash
   ```
-
 - **Windows (PowerShell):**
   ```powershell
-  irm https://github.com/wanjohimoses26/kinosync/releases/latest/download/install.ps1 | iex
+  irm https://raw.githubusercontent.com/wanjohimoses26/kinosync/main/installers/install.ps1 | iex
   ```
 
-> Your **partner does not need to install anything** — they can simply open your invite link in any browser, or bookmark the GitHub Pages Magic Join Portal (`docs/index.html`) and enter your shared **Party Name + Passphrase**.
+Then just type `kinosync` (or `watchparty`), or click **KinoSync** in your app menu — it opens **one clean app window** with your free Internet link and Same Wi-Fi ready automatically.
+
+> **Guests don't need to install anything** — they just open your invite link in any desktop or mobile browser, or enter your **Party Name + Passphrase**.
+
+---
+
+### Remote Server / VPS (24/7 Headless Hosting)
+
+Run KinoSync 24/7 on any Linux VPS (Ubuntu, Debian, Arch, Fedora — no GUI needed, ~13 MB RAM):
+
+#### Option 1 — Zero-Config 24/7 Server (Free Automatic HTTPS Link, No Domain Needed)
+```bash
+curl -fsSL https://raw.githubusercontent.com/wanjohimoses26/kinosync/main/installers/install-server.sh | bash
+```
+
+#### Option 2 — With Your Own Domain (Behind Caddy or Nginx — Fastest & Permanent)
+```bash
+curl -fsSL https://raw.githubusercontent.com/wanjohimoses26/kinosync/main/installers/install-server.sh | bash -s -- \
+  --public-url https://watch.yourdomain.com \
+  --no-tunnel
+```
+Then generate your copy-paste HTTPS reverse-proxy config in 1 command:
+```bash
+kinosync proxy-config caddy watch.yourdomain.com
+# or:
+kinosync proxy-config nginx watch.yourdomain.com
+```
+
+#### Option 3 — Permanent Cloudflare Named Tunnel (Zero Open Firewall Ports)
+```bash
+curl -fsSL https://raw.githubusercontent.com/wanjohimoses26/kinosync/main/installers/install-server.sh | bash -s -- \
+  --token YOUR_CLOUDFLARE_TUNNEL_TOKEN
+```
+
+#### Option 4 — Auto-Publish an Easy Party Code on Boot
+Add `--party` and `--pass` to any server install so friends join without ever pasting links:
+```bash
+curl -fsSL https://raw.githubusercontent.com/wanjohimoses26/kinosync/main/installers/install-server.sh | bash -s -- \
+  --party our-cinema \
+  --pass secret-passphrase \
+  --pin 1234
+```
+
+#### Option 5 — Docker / Docker Compose
+```bash
+git clone https://github.com/wanjohimoses26/kinosync.git && cd kinosync
+docker compose up -d
+```
+
+---
+
+## Everyday & Server Management Commands
+
+### Personal / Desktop Commands
+| Command | Action |
+| :--- | :--- |
+| `kinosync` (or `watchparty`) | Opens the single KinoSync Main App window with Internet + Same Wi-Fi ready |
+| `kinosync update` | Download, SHA-256 verify, self-test, and atomically update to the latest release |
+| `kinosync link` | Print and copy your active invite link |
+| `kinosync status` | Show live URLs, connected viewers, and RAM usage |
+| `kinosync stop` | Gracefully stop a running instance |
+| `kinosync rollback` | Restore the previous working binary from `~/.kinosync/backups` |
+| `kinosync --offline` | Same Wi-Fi / LAN only (skip public Internet tunnel) |
+| `kinosync --control-center` | Optional legacy desktop Control Center window |
+
+### Remote Server / VPS Commands
+| Command | Action |
+| :--- | :--- |
+| `kinosync serve [flags]` | Run headless foreground server (`--port`, `--public-url`, `--no-tunnel`, `--token`, `--party`, `--pass`, `--pin`) |
+| `kinosync service install [flags]` | Install, enable on boot, and start 24/7 `systemd` service (auto-detects root vs. user systemd) |
+| `kinosync service status` | Check 24/7 server health & uptime |
+| `kinosync service logs -f` | Stream live server logs (`journalctl`) |
+| `kinosync service restart` | Restart the background server |
+| `kinosync service stop` / `start` | Stop or start the background server |
+| `kinosync service uninstall` | Disable and remove the `systemd` unit cleanly |
+| `kinosync proxy-config caddy <domain>` | Print a ready-to-use Caddy HTTPS reverse-proxy snippet (also supports `nginx`) |
+| `kinosync update && kinosync service restart` | Update your VPS to the latest GitHub Release in one line |
 
 ---
 
 ## Key Highlights
 
-- **Twin-Play (Dual-Local Movie Sync):** Both computers play their own local `.mp4`/`.mkv`/`.webm` file at full native 4K bitrate while play, pause, seek, and subtitles stay locked within `<40ms`. Includes `<5ms` `192 KB` SHA-256 cut/edition mismatch detection, host-side `ffmpeg` MKV AC3/DTS audio remux fix, and one-click room `.srt`/`.vtt` subtitle sharing with `±0.1s` delay tuning (`G`/`H`).
-- **Zero-Buffer Streaming & Pre-Watch Movie Transfer:** Partner doesn't have the movie yet? Stream with adaptive quality profiles (`Original Copy`, `High 1080p 8Mbps`, `Smooth 720p 3.5Mbps`), download a resumable full copy directly from the host, or send multi-GB movie files (up to 30 GB) between parties before watching with automatic disconnect resume!
-- **Encrypted Magic Party Code (Never Copy Tunnel Links Again):** Share a **Party Name + Passphrase** once. KinoSync encrypts your live Cloudflare URL locally with **AES-256-GCM (PBKDF2 150k)** and publishes across **EMQX + HiveMQ + Mosquitto (MQTT-WSS Retained) + ntfy.sh** in parallel (with rate-limit cooldown protection, custom/self-hosted relay support, and manual link fallback).
-- **Resilient Cloudflare Tunnel + WebRTC P2P Survival:** Waits for Cloudflare edge registration + `1.1.1.1` DNS propagation before showing links/QR codes (no `NXDOMAIN` errors). If the tunnel hiccups mid-movie, direct WebRTC P2P DataChannels keep sync, voice, and chat running uninterrupted and silently deliver the fresh tunnel URL!
-- **Complete Non-Game Kosmi Room Suite:**
-  - Multi-room Public/Private Lobby, Knock-to-Join waiting room, live Room PINs, and Host/Moderator controls (`kick`, `ban`, `mute`, `unseat`, `lock controls`).
-  - **"Take a Seat"** virtual seating dock with **WebAudio Spatial Couch Stereo**, **Smart Movie Auto-Ducking**, Dark-Room Low-Light camera boost, and Draggable Fullscreen PiP webcam strip.
-  - **6 Virtual Environments** (*35mm Grand Cinema*, *Virtual Living Room*, *Retro Drive-In*, *Cozy Coffee Shop*, *Midnight Pub*, *Pure Void*) + automatic **House Lights** dimming.
-  - **11 Built-In Room Apps:** Twin-Play, On-Demand Shared Virtual Browser (Chromium CDP + Privacy Login Shield), Host Direct Stream, YouTube & DJ Queue, IPTV/HLS `.m3u` Tuner, Uncapped 4K60 Screen Share, Music Jukebox, Soundboard + Ambient Soundscapes, Collaborative Whiteboard + Pause-Frame Cinema Telestrator, Room File/Link Drop + Photo/PDF Presenter, and Coworking Pomodoro/Watchlist/Polls.
-- **Never Lose Your Place:** Saves checkpoints every 3s to SQLite (`~/.kinosync/vault.sqlite`). If a partner's internet drops, playback **auto-pauses and rewinds 2 seconds** so nobody misses a scene.
-
----
-
-## Terminal Shortcuts & Commands
-
-| Command | Action |
-| :--- | :--- |
-| `kinosync` (or `watchparty`) | Opens the Native Desktop Control Center GUI (auto-falls back to interactive CLI over SSH) |
-| `kinosync --cli` | Launch in pure terminal dashboard mode with Unicode QR code |
-| `kinosync --offline` | Same Wi-Fi / LAN mode only (no Cloudflare tunnel) |
-| `kinosync link` | Print and copy the active Watch Party invite link |
-| `kinosync status` | Show active room URLs, viewer count, and memory usage |
-| `kinosync stop` | Gracefully stop a running instance |
-| `kinosync update` | Download, SHA-256 verify, self-test, and atomically apply latest GitHub Release |
-| `kinosync rollback` | Restore the previous working binary from `~/.kinosync/backups` |
-| `kinosync --install` / `--uninstall` | Install or remove CLI aliases and OS app launcher cleanly |
+- **Twin-Play (Dual-Local Movie Sync) + `~/KinoSync Movies` Folder:** Both people play their own downloaded `.mp4`/`.mkv`/`.webm` file at full native 4K quality with zero video upload while play, pause, seek, and subtitles stay locked within `<40ms`. Auto-scans `~/KinoSync Movies`, detects edition/cut mismatches via instant 192 KB SHA-256 hashing, auto-remuxes incompatible MKV audio via `ffmpeg`, and offers 1-click fallback to stream from the member with the fastest connection if you don't have the file yet.
+- **Zero-Buffer Streaming & Pre-Watch Movie Transfer:** Stream with adaptive quality profiles (`Original`, `1080p`, `720p`) or transfer multi-GB movie files (up to 30 GB) with automatic disconnect resume before watching.
+- **Encrypted Easy Party Code (Skip Pasting Links):** Share one **Party Name + Passphrase**. KinoSync encrypts your live link locally with **AES-256-GCM (PBKDF2 150k)** and publishes across **EMQX + HiveMQ + Mosquitto + ntfy.sh** in parallel, updating automatically if your tunnel rotates.
+- **Resilient Triple-Fallback HTTPS Tunnel + WebRTC P2P:** Uses Cloudflare Quick Tunnels as primary with instant automatic failover to `serveo.net` (and `localhost.run` as last resort) plus `gzip` static asset compression so remote guests load fast (~2–4s) with zero hangs. Direct WebRTC DataChannels keep sync, voice, and chat alive even during tunnel reconnects.
+- **Full Non-Game Kosmi Room Suite:** Multi-room Lobby, Knock-to-Join, Room PINs, Moderation, Virtual Seats with WebAudio Spatial Stereo & Movie Auto-Ducking, 6 Virtual Environments, YouTube/Twitch/Vimeo/Dailymotion/SoundCloud + DJ Queue, On-Demand Shared Virtual Browser (Chromium CDP + Privacy Shield), IPTV/HLS `.m3u` Tuner, Uncapped 4K60 Screen Share, Whiteboard + Pause-Frame Telestrator, Room File/Link Drop, Pomodoro/Polls/Watchlist, and Mobile Portrait responsive layout.
+- **Never Lose Your Place:** Auto-saves checkpoints every 3s to SQLite (`~/.kinosync/vault.sqlite`) and auto-pauses + rewinds 2s if a partner disconnects.
 
 ---
 
@@ -65,16 +120,6 @@ npm --prefix web run build
 cargo build --release
 ./target/release/kinosync --install
 ```
-
-## Maintainer Releases
-
-Write your changes under `## [Unreleased]` in `CHANGELOG.md`, then run:
-
-```bash
-./release.sh 1.0.1
-```
-
-GitHub Actions automatically runs all tests, compiles Linux/macOS/Windows binaries with `.sha256` checksums, and publishes the release. Enable GitHub Pages from `/docs` to host your zero-install Magic Join Portal!
 
 ## License
 
