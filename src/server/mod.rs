@@ -87,6 +87,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/media/register", post(api_register_host_media))
         .route("/api/movies-folder", get(api_list_movies_folder))
         .route("/api/movies-folder/open", post(api_open_movies_folder))
+        .route("/api/youtube/search", get(api_youtube_search))
         .route("/api/update/check", get(api_update_check))
         .route("/api/update/apply", post(api_update_apply))
         .route("/api/shutdown", post(api_shutdown))
@@ -975,6 +976,178 @@ async fn api_open_movies_folder(
     Json(json!({ "ok": true, "folder": dir.display().to_string() })).into_response()
 }
 
+#[derive(Deserialize)]
+struct YouTubeSearchQuery {
+    q: Option<String>,
+}
+
+fn url_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn collect_yt_videos(val: &Value, out: &mut Vec<Value>, seen: &mut std::collections::HashSet<String>) {
+    if out.len() >= 18 {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            if let Some(vr) = map.get("videoRenderer").and_then(|v| v.as_object()) {
+                if let Some(vid) = vr.get("videoId").and_then(|v| v.as_str()) {
+                    if !vid.is_empty() && seen.insert(vid.to_string()) {
+                        let title = vr
+                            .get("title")
+                            .and_then(|t| t.get("runs"))
+                            .and_then(|r| r.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.get("text").and_then(|s| s.as_str()))
+                                    .collect::<String>()
+                            })
+                            .or_else(|| {
+                                vr.get("title")
+                                    .and_then(|t| t.get("simpleText"))
+                                    .and_then(|s| s.as_str())
+                                    .map(|s| s.to_string())
+                            })
+                            .unwrap_or_default();
+                        let channel = vr
+                            .get("ownerText")
+                            .and_then(|t| t.get("runs"))
+                            .and_then(|r| r.as_array())
+                            .and_then(|arr| arr.first())
+                            .and_then(|x| x.get("text"))
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let duration = vr
+                            .get("lengthText")
+                            .and_then(|t| t.get("simpleText"))
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("LIVE")
+                            .to_string();
+                        let views = vr
+                            .get("shortViewCountText")
+                            .and_then(|t| t.get("simpleText"))
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if !title.is_empty() {
+                            out.push(json!({
+                                "video_id": vid,
+                                "title": title,
+                                "channel": channel,
+                                "duration": duration,
+                                "views": views,
+                                "thumbnail": format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg"),
+                                "url": format!("https://www.youtube.com/watch?v={vid}")
+                            }));
+                        }
+                    }
+                }
+            }
+            for v in map.values() {
+                collect_yt_videos(v, out, seen);
+                if out.len() >= 18 {
+                    break;
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                collect_yt_videos(v, out, seen);
+                if out.len() >= 18 {
+                    break;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn api_youtube_search(Query(query): Query<YouTubeSearchQuery>) -> impl IntoResponse {
+    let raw_q = query.q.unwrap_or_default();
+    let trimmed = raw_q.trim();
+    let q = if trimmed.is_empty() {
+        "official movie trailers 2025 2026"
+    } else {
+        trimmed
+    };
+    let encoded = url_encode_query(q);
+    let url = format!("https://www.youtube.com/results?search_query={encoded}");
+
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36")
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return Json(json!({ "results": [], "error": e.to_string() })).into_response(),
+    };
+
+    let mut results = Vec::new();
+    let mut last_err = String::from("Could not read YouTube search results right now.");
+    for _attempt in 0..2 {
+        let resp = match client
+            .get(&url)
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Cookie", "CONSENT=YES+cb.20210328-17-p0.en+FX+667")
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("Search unreachable: {e}");
+                continue;
+            }
+        };
+
+        let html = match resp.text().await {
+            Ok(t) => t,
+            Err(e) => {
+                last_err = e.to_string();
+                continue;
+            }
+        };
+
+        let json_str = ["var ytInitialData = ", "window[\"ytInitialData\"] = ", "ytInitialData = "]
+            .iter()
+            .find_map(|marker| {
+                let idx = html.find(marker)?;
+                let rest = &html[idx + marker.len()..];
+                let end = rest.find(";</script>").or_else(|| rest.find(";\n"))?;
+                Some(&rest[..end])
+            });
+
+        let Some(raw_json) = json_str else {
+            last_err = "Could not read YouTube search results right now.".to_string();
+            continue;
+        };
+
+        let Ok(parsed) = serde_json::from_str::<Value>(raw_json) else {
+            last_err = "YouTube search response format changed.".to_string();
+            continue;
+        };
+
+        let mut seen = std::collections::HashSet::new();
+        collect_yt_videos(&parsed, &mut results, &mut seen);
+        if !results.is_empty() {
+            return Json(json!({ "query": q, "results": results })).into_response();
+        }
+    }
+
+    Json(json!({ "query": q, "results": results, "error": last_err })).into_response()
+}
+
 async fn api_update_check() -> impl IntoResponse {
     match updater::check_for_update().await {
         Ok(info) => Json(json!({ "update": info })),
@@ -1575,10 +1748,20 @@ async fn handle_client_event(
             r.media.active_app = app.clone();
             if let Some(url) = val.get("url").and_then(|v| v.as_str()) {
                 r.media.media_url = url.to_string();
-                r.media.media_key = format!("url:{url}");
+                r.media.media_key = if url.is_empty() {
+                    String::new()
+                } else {
+                    format!("url:{url}")
+                };
+            } else if app == "twin_play" || app == "lounge" || app == "whiteboard" || app == "screen_share" || app == "coworking" || app == "files" {
+                r.media.media_url.clear();
+                r.media.playing = false;
             }
             if let Some(title) = val.get("title").and_then(|v| v.as_str()) {
                 r.media.title = title.to_string();
+            } else if app == "twin_play" && r.media.media_key.starts_with("url:") {
+                r.media.title.clear();
+                r.media.media_key.clear();
             }
             if app == "web_player" || app == "iptv" || app == "jukebox" || app == "host_stream" {
                 r.media.playing = val.get("autoplay").and_then(|v| v.as_bool()).unwrap_or(false);

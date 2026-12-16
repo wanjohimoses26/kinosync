@@ -54,7 +54,7 @@ import { SocialSidebar } from './SocialSidebar';
 import { AppLauncherModal, InviteModal, RoomSettingsModal, SubtitleModal } from './AppModals';
 import { MovieTransferModal } from './MovieTransferModal';
 import { QuickGuideModal } from './OnboardingGuide';
-import { parseWebMediaSource, WebEmbedStage } from './YouTubeSyncPlayer';
+import { MiniYouTubeBrowser, parseWebMediaSource, WebEmbedStage } from './YouTubeSyncPlayer';
 import {
   CoworkingStage,
   FileDropPresenter,
@@ -185,6 +185,7 @@ export const RoomView: React.FC<RoomViewProps> = ({
   const [statusDraft, setStatusDraft] = useState('');
   const [streamQuality, setStreamQuality] = useState<'native' | 'high' | 'smooth'>('native');
   const [bufferedAheadSec, setBufferedAheadSec] = useState(0);
+  const [remoteSyncNonce, setRemoteSyncNonce] = useState(0);
 
   // Refs for deterministic cleanup & zero-re-render sync math
   const wsRef = useRef<WebSocket | null>(null);
@@ -197,7 +198,7 @@ export const RoomView: React.FC<RoomViewProps> = ({
   const hlsRef = useRef<{ destroy: () => void } | null>(null);
   const serverOffsetMsRef = useRef(0);
   const lastRttRef = useRef(0);
-  const suppressSyncEmitRef = useRef(false);
+  const suppressSyncUntilRef = useRef(0);
   const idleTimerRef = useRef<number | null>(null);
   const duckedRef = useRef(false);
   const baseVolumeRef = useRef(1);
@@ -252,7 +253,8 @@ export const RoomView: React.FC<RoomViewProps> = ({
       const diff = targetPos - v.currentTime;
       setDriftMs(Math.round(diff * 1000));
 
-      suppressSyncEmitRef.current = true;
+      const until = Date.now() + 1000;
+      if (until > suppressSyncUntilRef.current) suppressSyncUntilRef.current = until;
       if (forceHardSeek || Math.abs(diff) > 0.75) {
         if (Number.isFinite(targetPos) && (!v.duration || targetPos <= v.duration)) {
           v.currentTime = targetPos;
@@ -273,9 +275,6 @@ export const RoomView: React.FC<RoomViewProps> = ({
         v.pause();
         setAutoplayBlocked(false);
       }
-      window.setTimeout(() => {
-        suppressSyncEmitRef.current = false;
-      }, 220);
     },
     []
   );
@@ -441,6 +440,7 @@ export const RoomView: React.FC<RoomViewProps> = ({
               : prev
           );
           if (msg.actor_id !== userId) {
+            setRemoteSyncNonce((n) => n + 1);
             applyRemotePlayback(playing, pos, rate, srvMs, action === 'seek');
             if (action === 'play' || action === 'pause') {
               pushToast(`${String(msg.actor)} ${action === 'play' ? 'resumed' : 'paused'} at ${formatTimecode(pos)}`);
@@ -752,6 +752,8 @@ export const RoomView: React.FC<RoomViewProps> = ({
   const togglePlayPause = useCallback(() => {
     const v = videoRef.current;
     if (!v) return;
+    // Suppress native onPlay/onPause echo and emit cleanly ONCE
+    suppressSyncUntilRef.current = Date.now() + 800;
     if (v.paused) {
       v.play().catch(() => {});
       emitSync('play', v.currentTime);
@@ -765,6 +767,7 @@ export const RoomView: React.FC<RoomViewProps> = ({
     (sec: number) => {
       const v = videoRef.current;
       const clamped = Math.max(0, duration > 0 ? Math.min(duration, sec) : sec);
+      suppressSyncUntilRef.current = Date.now() + 800;
       if (v) v.currentTime = clamped;
       setCurrentTime(clamped);
       emitSync('seek', clamped);
@@ -1148,9 +1151,9 @@ export const RoomView: React.FC<RoomViewProps> = ({
 
         {/* Center Activity Switcher */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-          <button className="btn btn-sm" onClick={() => setShowAppLauncher(true)} title="Switch Room Activity">
+          <button className="btn btn-sm" onClick={() => setShowAppLauncher(true)} title="Switch Room Activity (Local Movie, YouTube, Screen Share, Websites, Whiteboard…)">
             <LayoutGrid size={13} />
-            <span style={{ textTransform: 'capitalize' }}>{activeApp.replace('_', ' ')}</span>
+            <span style={{ textTransform: 'capitalize' }}>{activeApp.replace('_', ' ')} ▾</span>
           </button>
           <button
             className="btn btn-sm btn-ghost"
@@ -1498,6 +1501,7 @@ export const RoomView: React.FC<RoomViewProps> = ({
                   playbackRate={room.media.playback_rate}
                   stateUpdatedAtMs={room.media.state_updated_at_ms}
                   serverOffsetMs={serverOffsetMsRef.current}
+                  remoteSyncNonce={remoteSyncNonce}
                   onSyncEmit={(action, pos, dur, rate) => {
                     sendEvent({
                       type: 'sync_control',
@@ -1507,9 +1511,14 @@ export const RoomView: React.FC<RoomViewProps> = ({
                       playback_rate: rate,
                     });
                   }}
-                  onLoadNewUrl={(url) =>
-                    sendEvent({ type: 'switch_app', app: 'web_player', url, title: url, autoplay: true })
+                  onLoadNewUrl={(url, title) =>
+                    sendEvent({ type: 'switch_app', app: 'web_player', url, title: title || url, autoplay: true })
                   }
+                  onQueueVideo={(url, title) =>
+                    sendEvent({ type: 'queue_add', title, url, media_type: 'youtube' })
+                  }
+                  onBackToLocal={() => sendEvent({ type: 'switch_app', app: 'twin_play', url: '', title: '' })}
+                  onOpenApps={() => setShowAppLauncher(true)}
                   onTimeUpdate={(cur, dur) => {
                     setCurrentTime(cur);
                     if (dur > 0) setDuration(dur);
@@ -1570,11 +1579,29 @@ export const RoomView: React.FC<RoomViewProps> = ({
                       onWaiting={() => sendEvent({ type: 'buffering_state', buffering: true })}
                       onCanPlay={() => sendEvent({ type: 'buffering_state', buffering: false })}
                       onPlay={() => {
-                        if (!suppressSyncEmitRef.current) emitSync('play');
+                        if (Date.now() < suppressSyncUntilRef.current) return;
+                        if (roomRef.current?.media.playing) return;
+                        suppressSyncUntilRef.current = Date.now() + 700;
+                        emitSync('play');
                       }}
                       onPause={() => {
-                        if (!suppressSyncEmitRef.current) emitSync('pause');
+                        if (Date.now() < suppressSyncUntilRef.current) return;
+                        if (!roomRef.current?.media.playing) return;
+                        suppressSyncUntilRef.current = Date.now() + 700;
+                        emitSync('pause');
                       }}
+                    />
+                  ) : activeApp === 'web_player' ? (
+                    <MiniYouTubeBrowser
+                      onPlayVideo={(url, title) =>
+                        sendEvent({ type: 'switch_app', app: 'web_player', url, title, autoplay: true })
+                      }
+                      onQueueVideo={(url, title) => {
+                        sendEvent({ type: 'queue_add', title, url, media_type: 'youtube' });
+                        pushToast(`Added "${title}" to Up Next queue!`, 'ok');
+                      }}
+                      onBackToLocal={() => sendEvent({ type: 'switch_app', app: 'twin_play', url: '', title: '' })}
+                      onOpenApps={() => setShowAppLauncher(true)}
                     />
                   ) : (
                     <div className={`theater-empty-stage ${dragOver ? 'drag-over' : ''}`}>

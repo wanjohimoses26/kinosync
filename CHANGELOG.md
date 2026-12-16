@@ -5,6 +5,16 @@ A line `min_version: X.Y.Z` or `critical: true` inside a release's notes makes t
 
 ## [Unreleased]
 
+## [1.0.8] - 2026-12-16
+
+### Mini-YouTube App & Glitch-Free Play/Pause Sync
+- **Built-In Mini-YouTube Search & Browse (Just Like Kosmi):** Switching to **YouTube / Twitch / URL** now opens a full in-room Mini-YouTube browser with a search bar, quick category pills (*Movie Trailers*, *Music*, *Lofi & Chill*, *Comedy*, *Documentaries*, *Gaming*, *Anime*), thumbnail video cards with duration & views, 1-click **Play Now**, and **+ Queue** — plus pasting any YouTube, Twitch, Vimeo, Dailymotion, SoundCloud, or MP4 link works in the exact same bar. While watching, click **Browse** anytime to search & queue the next video without stopping playback.
+- **Fixed Play/Pause Glitches & Sudden Self-Playback (Host & Guest):**
+  - Replaced racy boolean `setTimeout` suppression windows with monotonic timestamp deadlines and authoritative `desiredPlaying` state guards across both YouTube IFrame API and HTML5 `<video>`.
+  - Fixed YouTube `seekTo()` asynchronously auto-playing paused videos and broadcasting phantom `play` events back to the room.
+  - Removed `serverOffsetMs` from YouTube sync `useEffect` dependencies so 5-second NTP pings never re-trigger seeks/play/pause.
+  - Eliminated duplicate play/pause emissions from `togglePlayPause()` + `<video onPlay/onPause>`.
+
 ## [1.0.7] - 2026-12-16
 
 ### First-Class Remote Server / VPS Hosting
