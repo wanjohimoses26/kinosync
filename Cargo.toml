@@ -1,0 +1,52 @@
+[package]
+name = "kinosync"
+version = "1.0.0"
+edition = "2021"
+description = "KinoSync — High-efficiency Kosmi-style watch party, virtual lounge, and zero-loss dual-local movie sync with native desktop GUI and Cloudflare tunnel resilience"
+license = "MIT"
+repository = "https://github.com/wanjohimoses26/kinosync"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["ws", "multipart"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10"
+hex = "0.4"
+pbkdf2 = "0.12"
+hmac = "0.12"
+aes-gcm = "0.10"
+rand = "0.8"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+rust-embed = { version = "8", features = ["compression", "mime-guess"] }
+mime_guess = "2"
+qrcode = "0.14"
+iced = { version = "0.13", features = ["tokio", "svg", "advanced", "tiny-skia"] }
+arboard = "3"
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+dirs = "5"
+clap = { version = "4", features = ["derive"] }
+open = "5"
+local-ip-address = "0.6"
+bytes = "1"
+base64 = "0.22"
+urlencoding = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+rfd = { version = "0.15", features = ["tokio"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

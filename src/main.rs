@@ -1,0 +1,348 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
+mod cli;
+mod config;
+mod db;
+mod gui;
+mod installer;
+mod qr;
+mod rendezvous;
+mod server;
+mod tunnel;
+mod updater;
+
+use crate::config::{
+    clear_runtime_state, data_dir, discover_lan_ip, write_runtime_state, AppConfig,
+    RuntimeStateSnapshot, ShareMode, APP_VERSION,
+};
+use crate::db::VaultDb;
+use crate::rendezvous::RendezvousManager;
+use crate::server::sync_engine::RoomHub;
+use crate::server::{build_router, AppState};
+use crate::tunnel::{TunnelStatus, TunnelSupervisor};
+use clap::{Parser, Subcommand};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::sync::RwLock;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "kinosync",
+    version = APP_VERSION,
+    about = "KinoSync — High-efficiency Kosmi-style Watch Party, Virtual Lounge & Dual-Local Movie Sync"
+)]
+struct Args {
+    #[command(subcommand)]
+    command: Option<SubCmd>,
+
+    /// Run in interactive terminal CLI mode instead of opening the Native Desktop GUI
+    #[arg(long)]
+    cli: bool,
+
+    /// Run in Offline / Same Wi-Fi mode only (do not start Cloudflare Tunnel)
+    #[arg(long)]
+    offline: bool,
+
+    /// Do not automatically open the browser / Screening Room on startup
+    #[arg(long)]
+    no_open: bool,
+
+    /// Local port to bind (default: 4280)
+    #[arg(long)]
+    port: Option<u16>,
+
+    /// Optional Named Cloudflare Tunnel token (for a permanent unchanging domain)
+    #[arg(long)]
+    token: Option<String>,
+
+    /// Install terminal commands (kinosync, watchparty) and desktop launcher
+    #[arg(long)]
+    install: bool,
+
+    /// Remove installed terminal commands and desktop launcher
+    #[arg(long)]
+    uninstall: bool,
+
+    /// Internal health self-test used by the atomic self-updater before swapping versions
+    #[arg(long, hide = true)]
+    self_test: bool,
+}
+
+#[derive(Subcommand, Debug)]
+enum SubCmd {
+    /// Print and copy the active Watch Party invite link
+    Link,
+    /// Show status of a running KinoSync instance
+    Status,
+    /// Stop a running KinoSync instance cleanly
+    Stop,
+    /// Check and apply SHA-256 verified update from GitHub Releases
+    Update,
+    /// Roll back to the previous verified backup binary
+    Rollback,
+}
+
+fn has_graphical_display() -> bool {
+    if cfg!(target_os = "windows") || cfg!(target_os = "macos") {
+        return true;
+    }
+    std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some()
+}
+
+fn main() {
+    let args = Args::parse();
+
+    if args.self_test {
+        // Verify SQLite, QR, Crypto, and embedded UI work before updater commits swap
+        let db = VaultDb::open_in_memory().expect("sqlite self-test");
+        let _ = db.list_watch_history(1).expect("history self-test");
+        let _ = qr::generate_svg("https://kinosync.test").expect("qr self-test");
+        let (_, key) = rendezvous::derive_party_keys("test", "test");
+        assert_eq!(key.len(), 32);
+        println!("kinosync {APP_VERSION} self-test OK");
+        return;
+    }
+
+    updater::confirm_pending_update();
+
+    if args.install {
+        match installer::install_shortcuts(true) {
+            Ok(lines) => {
+                for l in lines {
+                    println!("{l}");
+                }
+            }
+            Err(e) => {
+                eprintln!("Install error: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if args.uninstall {
+        match installer::uninstall_shortcuts() {
+            Ok(lines) => {
+                for l in lines {
+                    println!("{l}");
+                }
+            }
+            Err(e) => {
+                eprintln!("Uninstall error: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if let Some(sub) = args.command {
+        match sub {
+            SubCmd::Link => std::process::exit(cli::print_active_link()),
+            SubCmd::Status => std::process::exit(cli::print_running_status()),
+            SubCmd::Stop => std::process::exit(cli::stop_running_instance()),
+            SubCmd::Rollback => match updater::rollback_latest_backup() {
+                Ok(p) => {
+                    println!("Restored previous version from {p}");
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("Rollback failed: {e}");
+                    std::process::exit(1);
+                }
+            },
+            SubCmd::Update => {
+                let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+                rt.block_on(async {
+                    println!("Checking GitHub Releases for KinoSync updates…");
+                    match updater::check_for_update().await {
+                        Ok(Some(info)) => {
+                            println!(
+                                "Found v{} (current v{}). Downloading & verifying SHA-256…",
+                                info.latest_version, info.current_version
+                            );
+                            match updater::apply_update(&info).await {
+                                Ok(backup) => println!(
+                                    "Updated cleanly to v{}! Previous backup saved at {}",
+                                    info.latest_version,
+                                    backup.display()
+                                ),
+                                Err(e) => {
+                                    eprintln!("Update failed safely: {e}");
+                                    std::process::exit(1);
+                                }
+                            }
+                        }
+                        Ok(None) => println!("Already up to date (v{APP_VERSION})."),
+                        Err(e) => {
+                            eprintln!("Update check failed: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                });
+                return;
+            }
+        }
+    }
+
+    let mut cfg = AppConfig::load();
+    if let Some(p) = args.port {
+        cfg.port = p;
+    }
+    if args.offline {
+        cfg.share_mode = ShareMode::Offline;
+    }
+    if let Some(tok) = args.token {
+        cfg.named_tunnel_token = tok;
+    }
+
+    let db_path = data_dir().join("vault.sqlite");
+    let db = VaultDb::open(&db_path).expect("Failed to open KinoSync SQLite vault");
+    let hub = RoomHub::new(db, &cfg);
+    let rendezvous = RendezvousManager::new();
+
+    // Start Tokio runtime on background thread so iced Native Desktop GUI owns the main UI thread cleanly
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Failed creating Tokio runtime");
+
+    let (bound_port, state) = rt.block_on(async {
+        let mut listener = tokio::net::TcpListener::bind(("0.0.0.0", cfg.port)).await;
+        if listener.is_err() {
+            listener = tokio::net::TcpListener::bind(("0.0.0.0", 0)).await;
+        }
+        let listener = listener.expect("Cannot bind local HTTP port");
+        let port = listener.local_addr().unwrap().port();
+        let tunnel = TunnelSupervisor::new(port);
+        let state = AppState {
+            hub: Arc::clone(&hub),
+            tunnel: Arc::clone(&tunnel),
+            rendezvous: Arc::clone(&rendezvous),
+            config: Arc::new(RwLock::new(cfg.clone())),
+            port,
+        };
+
+        let router = build_router(state.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        // Start supervised Cloudflare Tunnel (or Offline mode)
+        state
+            .tunnel
+            .start(
+                cfg.share_mode,
+                cfg.named_tunnel_token.clone(),
+                cfg.named_tunnel_url.clone(),
+            )
+            .await;
+
+        // Wire Tunnel events -> Room P2P broadcast + Encrypted Multi-Relay Party Code auto-publish + Runtime state file
+        let ev_state = state.clone();
+        tokio::spawn(async move {
+            let mut rx = ev_state.tunnel.subscribe();
+            let lan_ip = discover_lan_ip();
+            while let Ok(ev) = rx.recv().await {
+                if let TunnelStatus::Ready { ref url, .. } = ev.status {
+                    ev_state.hub.broadcast_tunnel_rotated(url).await;
+
+                    // Automatically update encrypted Party Code beacon across EMQX/HiveMQ/Mosquitto/ntfy.sh!
+                    let cfg_now = ev_state.config.read().await.clone();
+                    if cfg_now.rendezvous_enabled
+                        && !cfg_now.party_name.trim().is_empty()
+                        && !cfg_now.party_passphrase.trim().is_empty()
+                    {
+                        let slug = ev_state.hub.default_slug.read().await.clone();
+                        let room_arc = ev_state.hub.get_or_create_room(&slug).await;
+                        let (rname, has_pw) = {
+                            let r = room_arc.read().await;
+                            (r.name.clone(), r.password_hash.is_some())
+                        };
+                        let base = if !cfg_now.custom_public_url.trim().is_empty() {
+                            cfg_now.custom_public_url.clone()
+                        } else {
+                            url.clone()
+                        };
+                        let full_url = format!("{}/r/{}", base.trim_end_matches('/'), slug);
+                        let lan_url = Some(format!("http://{}:{}/r/{}", lan_ip, ev_state.port, slug));
+                        let _ = ev_state
+                            .rendezvous
+                            .publish_if_changed(
+                                &cfg_now.party_name,
+                                &cfg_now.party_passphrase,
+                                &cfg_now.rendezvous_relay_url,
+                                &cfg_now.rendezvous_backup_relay_url,
+                                &full_url,
+                                lan_url,
+                                &slug,
+                                &rname,
+                                has_pw,
+                                false,
+                            )
+                            .await;
+                    }
+                }
+
+                let slug = ev_state.hub.default_slug.read().await.clone();
+                let viewers = ev_state.hub.total_connected_viewers().await;
+                write_runtime_state(&RuntimeStateSnapshot {
+                    pid: std::process::id(),
+                    port: ev_state.port,
+                    local_url: format!("http://127.0.0.1:{}", ev_state.port),
+                    lan_url: format!("http://{}:{}", lan_ip, ev_state.port),
+                    tunnel_url: ev_state.tunnel.current_url(),
+                    active_room_slug: slug,
+                    viewers_count: viewers,
+                    updated_at: chrono::Utc::now().timestamp(),
+                });
+            }
+        });
+
+        // Write initial runtime state immediately for `kinosync status` & `kinosync link`
+        write_runtime_state(&RuntimeStateSnapshot {
+            pid: std::process::id(),
+            port,
+            local_url: format!("http://127.0.0.1:{port}"),
+            lan_url: format!("http://{}:{port}", discover_lan_ip()),
+            tunnel_url: None,
+            active_room_slug: "screening".to_string(),
+            viewers_count: 0,
+            updated_at: chrono::Utc::now().timestamp(),
+        });
+
+        (port, state)
+    });
+
+    // Auto-open the Screening Room in the user's browser/app window right after startup
+    if cfg.auto_open_room && !args.no_open && has_graphical_display() {
+        let open_url = format!("http://127.0.0.1:{bound_port}/r/screening");
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(450));
+            gui::window_launcher::open_screening_room_window(&open_url);
+        });
+    }
+
+    let use_gui = !args.cli && has_graphical_display();
+    if use_gui {
+        if let Err(e) = gui::app::launch_gui(state.clone(), cfg.clone()) {
+            eprintln!("{e} — falling back cleanly to interactive CLI mode.");
+            rt.block_on(cli::run_interactive_cli(state.clone(), cfg.share_mode));
+        }
+    } else {
+        rt.block_on(cli::run_interactive_cli(state.clone(), cfg.share_mode));
+    }
+
+    // Deterministic cleanup: stop cloudflared, virtual browser, and clear PID state
+    rt.block_on(async {
+        state.tunnel.stop().await;
+        state.hub.stop_all_virtual_browsers().await;
+    });
+    clear_runtime_state();
+}

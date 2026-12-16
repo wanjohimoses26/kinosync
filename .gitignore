@@ -1,0 +1,9 @@
+/target
+/web/node_modules
+/web/dist
+*.log
+*.sqlite*
+.DS_Store
+Thumbs.db
+release_notes.md
+dist/

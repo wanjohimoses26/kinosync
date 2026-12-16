@@ -1,0 +1,111 @@
+name: Release KinoSync
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test-web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm --prefix web ci || npm --prefix web install
+      - run: npm --prefix web run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+  build-binaries:
+    needs: test-web
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: kinosync-linux-x86_64
+            bin: kinosync
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset: kinosync-macos-aarch64
+            bin: kinosync
+          - os: macos-13
+            target: x86_64-apple-darwin
+            asset: kinosync-macos-x86_64
+            bin: kinosync
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: kinosync-windows-x86_64.exe
+            bin: kinosync.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install Linux X11/Wayland build libs
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev libasound2-dev pkg-config
+      - name: Run unit tests
+        run: cargo test --locked || cargo test
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Package & checksum
+        shell: bash
+        run: |
+          mkdir -p release-out
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "release-out/${{ matrix.asset }}"
+          if [[ "${{ runner.os }}" != "Windows" ]]; then
+            chmod +x "release-out/${{ matrix.asset }}"
+          fi
+          "./release-out/${{ matrix.asset }}" --self-test
+          (cd release-out && sha256sum "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256" 2>/dev/null || shasum -a 256 "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.asset }}
+          path: release-out/*
+
+  publish:
+    needs: build-binaries
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          merge-multiple: true
+          path: dist-assets
+      - name: Extract changelog notes
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          tag = os.environ['GITHUB_REF_NAME']
+          ver = tag.lstrip('v')
+          log = Path('CHANGELOG.md').read_text(encoding='utf-8')
+          sec = re.search(r'(?ms)^## \[' + re.escape(ver) + r'\][^\n]*\n(.*?)(?=^## \[|\Z)', log)
+          notes = sec.group(1).strip() if sec else f'Release {tag}'
+          Path('release_notes.md').write_text(notes + '\n', encoding='utf-8')
+          PY
+      - name: Copy installers into release assets
+        run: |
+          cp installers/install.sh dist-assets/install.sh
+          cp installers/install.ps1 dist-assets/install.ps1
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: release_notes.md
+          files: dist-assets/*

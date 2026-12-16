@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>KinoSync — Join Watch Party</title>
+  <style>
+    :root {
+      --bg: #09090b;
+      --panel: #121318;
+      --card: #181a21;
+      --border: rgba(255,255,255,0.09);
+      --text: #f3f1ec;
+      --muted: #989aa6;
+      --accent: #e5a93c;
+      --ok: #34d399;
+      --err: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 20px;
+      background: radial-gradient(ellipse at 50% 0%, rgba(229,169,60,0.09), var(--bg) 60%);
+      color: var(--text);
+      font-family: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+    .panel {
+      width: min(470px, 100%);
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 26px;
+      display: flex;
+      flex-direction: column;
+      gap: 15px;
+      box-shadow: 0 24px 64px rgba(0,0,0,0.55);
+    }
+    h1 { margin: 0; font-size: 20px; letter-spacing: -0.02em; }
+    p { margin: 0; font-size: 13px; color: var(--muted); line-height: 1.5; }
+    label { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--muted); }
+    input {
+      background: #0d0e12;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px 12px;
+      color: var(--text);
+      font-size: 14px;
+      outline: none;
+    }
+    input:focus { border-color: rgba(229,169,60,0.6); }
+    button {
+      border: none;
+      border-radius: 9px;
+      padding: 11px 16px;
+      font-size: 14px;
+      font-weight: 600;
+      background: var(--accent);
+      color: #0b0b0e;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .status {
+      padding: 10px 12px;
+      border-radius: 9px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      font-size: 12.5px;
+      line-height: 1.45;
+      display: none;
+    }
+    .status.show { display: block; }
+    .status.ok { border-color: rgba(52,211,153,0.4); color: var(--ok); }
+    .status.err { border-color: rgba(248,113,113,0.4); color: var(--err); }
+    .small { font-size: 11.5px; color: var(--muted); }
+    details summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <form class="panel" id="joinForm">
+    <div>
+      <h1>KinoSync Magic Join Portal</h1>
+      <p>Enter your shared <strong>Party Name</strong> and <strong>Passphrase</strong>. Automatically races across <strong>EMQX</strong>, <strong>HiveMQ</strong>, <strong>Mosquitto</strong> &amp; <strong>ntfy.sh</strong> and decrypts the host&apos;s live tunnel URL locally with AES-256-GCM!</p>
+    </div>
+
+    <label>
+      Party Name
+      <input id="party" placeholder="e.g. cozy-cinema" required autocomplete="off" />
+    </label>
+
+    <label>
+      Shared Passphrase
+      <input id="pass" type="password" placeholder="Your secret watch-party phrase" required />
+    </label>
+
+    <details>
+      <summary>Custom Relay / Manual Link Fallback</summary>
+      <div style="margin-top: 10px; display: flex; flex-direction: column; gap: 8px;">
+        <label>
+          Optional Custom Relay (wss://... or https://...)
+          <input id="relay" placeholder="https://ntfy.sh or wss://your-broker/mqtt" />
+        </label>
+        <label>
+          Manual Fallback Link (paste directly if needed)
+          <input id="manual" placeholder="https://....trycloudflare.com/r/screening" />
+        </label>
+      </div>
+    </details>
+
+    <button id="goBtn" type="submit">Find &amp; Enter Screening Room</button>
+    <div id="status" class="status"></div>
+    <div class="small">End-to-end encrypted in your browser via WebCrypto PBKDF2 (150k) + AES-256-GCM. No relay ever sees your URL, room name, or IP.</div>
+  </form>
+
+  <script>
+    const MQTT_BROKERS = [
+      'wss://broker.emqx.io:8084/mqtt',
+      'wss://broker.hivemq.com:8884/mqtt',
+      'wss://test.mosquitto.org:8081/mqtt'
+    ];
+    const NTFY_DEFAULT = 'https://ntfy.sh';
+
+    const partyEl = document.getElementById('party');
+    const passEl = document.getElementById('pass');
+    const relayEl = document.getElementById('relay');
+    const manualEl = document.getElementById('manual');
+    const statusEl = document.getElementById('status');
+    const goBtn = document.getElementById('goBtn');
+
+    partyEl.value = localStorage.getItem('ks_portal_party') || '';
+    relayEl.value = localStorage.getItem('ks_portal_relay') || '';
+
+    function setStatus(msg, kind) {
+      statusEl.textContent = msg;
+      statusEl.className = 'status show ' + (kind || '');
+    }
+
+    function toHex(buf) {
+      return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+    }
+    function concatBytes(a, b) {
+      const out = new Uint8Array(a.length + b.length);
+      out.set(a, 0);
+      out.set(b, a.length);
+      return out;
+    }
+
+    async function derivePartyKeys(partyName, passphrase) {
+      const enc = new TextEncoder();
+      const salt = enc.encode('kinosync-rendezvous-v1:' + partyName.trim().toLowerCase());
+      const baseKey = await crypto.subtle.importKey('raw', enc.encode(passphrase), 'PBKDF2', false, ['deriveBits']);
+      const masterBits = await crypto.subtle.deriveBits(
+        { name: 'PBKDF2', salt, iterations: 150000, hash: 'SHA-256' },
+        baseKey,
+        256
+      );
+      const master = new Uint8Array(masterBits);
+      const topicDigest = await crypto.subtle.digest('SHA-256', concatBytes(enc.encode('topic:'), master));
+      const topic = 'ks1-' + toHex(topicDigest).slice(0, 32);
+      const keyDigest = await crypto.subtle.digest('SHA-256', concatBytes(enc.encode('aead:'), master));
+      const aesKey = await crypto.subtle.importKey('raw', keyDigest, { name: 'AES-GCM' }, false, ['decrypt']);
+      return { topic, aesKey };
+    }
+
+    async function decryptBeacon(blob, aesKey) {
+      if (!blob || !blob.startsWith('KS1.')) throw new Error('Not a beacon');
+      const bin = atob(blob.slice(4));
+      const raw = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) raw[i] = bin.charCodeAt(i);
+      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: raw.slice(0, 12) }, aesKey, raw.slice(12));
+      return JSON.parse(new TextDecoder().decode(plain));
+    }
+
+    // Minimal pure-JS MQTT 3.1.1 over WSS retained-message fetcher (0 dependencies)
+    function mqttVarint(n) {
+      const out = [];
+      do { let b = n % 128; n = Math.floor(n / 128); if (n > 0) b |= 128; out.push(b); } while (n > 0);
+      return out;
+    }
+    function mqttStr(s) {
+      const b = new TextEncoder().encode(s);
+      return [(b.length >> 8) & 255, b.length & 255, ...b];
+    }
+    function fetchMqttRetained(brokerUrl, topic, aesKey) {
+      return new Promise((resolve) => {
+        let done = false;
+        const finish = (v) => { if (!done) { done = true; try { ws.close(); } catch {} resolve(v); } };
+        const timer = setTimeout(() => finish(null), 4500);
+        let ws;
+        try { ws = new WebSocket(brokerUrl, 'mqtt'); ws.binaryType = 'arraybuffer'; } catch { clearTimeout(timer); return resolve(null); }
+
+        ws.onopen = () => {
+          const cid = 'ks-web-' + Math.random().toString(36).slice(2, 10);
+          const body = [...mqttStr('MQTT'), 4, 2, 0, 20, ...mqttStr(cid)];
+          ws.send(new Uint8Array([0x10, ...mqttVarint(body.length), ...body]));
+        };
+        ws.onmessage = async (ev) => {
+          const u = new Uint8Array(ev.data);
+          if (u.length >= 4 && u[0] === 0x20 && u[3] === 0) {
+            const subBody = [0, 1, ...mqttStr('kinosync/v1/' + topic), 0];
+            ws.send(new Uint8Array([0x82, ...mqttVarint(subBody.length), ...subBody]));
+          } else if (u.length >= 4 && (u[0] & 0xF0) === 0x30) {
+            const qos = (u[0] & 0x06) >> 1;
+            let i = 1, mult = 1, rem = 0;
+            while (i < u.length) { const b = u[i++]; rem += (b & 127) * mult; if (!(b & 128)) break; mult *= 128; }
+            const end = Math.min(u.length, i + rem);
+            const tlen = (u[i] << 8) | u[i + 1];
+            i += 2 + tlen + (qos > 0 ? 2 : 0);
+            const txt = new TextDecoder().decode(u.slice(i, end));
+            try {
+              const dec = await decryptBeacon(txt, aesKey);
+              clearTimeout(timer);
+              finish(dec);
+            } catch {}
+          }
+        };
+        ws.onerror = () => { clearTimeout(timer); finish(null); };
+      });
+    }
+
+    async function fetchNtfy(relayUrl, topic, aesKey) {
+      try {
+        const resp = await fetch(`${relayUrl.replace(/\/+$/, '')}/${topic}/json?poll=1&since=12h`);
+        if (!resp.ok) return null;
+        const text = await resp.text();
+        let newest = null;
+        for (const line of text.split('\n')) {
+          if (!line.trim()) continue;
+          try {
+            const ev = JSON.parse(line);
+            if (ev.event === 'message' && ev.message) {
+              const p = await decryptBeacon(ev.message, aesKey);
+              if (!newest || p.updated_at >= newest.updated_at) newest = p;
+            }
+          } catch {}
+        }
+        return newest;
+      } catch { return null; }
+    }
+
+    document.getElementById('joinForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (manualEl.value.trim().startsWith('http')) {
+        window.location.href = manualEl.value.trim();
+        return;
+      }
+      const party = partyEl.value.trim();
+      const pass = passEl.value;
+      const custom = relayEl.value.trim();
+      localStorage.setItem('ks_portal_party', party);
+      localStorage.setItem('ks_portal_relay', custom);
+
+      goBtn.disabled = true;
+      setStatus('Deriving encrypted keys & querying EMQX, HiveMQ, Mosquitto & ntfy.sh in parallel…');
+      try {
+        const { topic, aesKey } = await derivePartyKeys(party, pass);
+        const jobs = [
+          ...MQTT_BROKERS.map(b => fetchMqttRetained(b, topic, aesKey)),
+          fetchNtfy(NTFY_DEFAULT, topic, aesKey)
+        ];
+        if (custom.startsWith('ws')) jobs.unshift(fetchMqttRetained(custom, topic, aesKey));
+        else if (custom.startsWith('http')) jobs.unshift(fetchNtfy(custom, topic, aesKey));
+
+        const results = (await Promise.all(jobs)).filter(Boolean);
+        results.sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+        const newest = results[0];
+
+        if (!newest || !newest.url) {
+          setStatus('No active party found across any relay yet. Double-check Party Name & Passphrase or paste a manual link.', 'err');
+          return;
+        }
+        setStatus(`Found "${newest.room_name}"! Entering screening room…`, 'ok');
+        setTimeout(() => { window.location.href = newest.url; }, 550);
+      } catch (err) {
+        setStatus('Lookup error: ' + (err.message || err) + '. Use manual link fallback.', 'err');
+      } finally {
+        goBtn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

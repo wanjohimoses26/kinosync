@@ -1,0 +1,16 @@
+{
+  "name": "KinoSync",
+  "short_name": "KinoSync",
+  "description": "Virtual Screening Room, Hangout Lounge & Dual-Local Movie Sync",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0A0A0C",
+  "theme_color": "#0A0A0C",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
