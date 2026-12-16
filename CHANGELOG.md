@@ -5,6 +5,17 @@ A line `min_version: X.Y.Z` or `critical: true` inside a release's notes makes t
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-16
+
+### Improved & Fixed
+- **Welcome Choice (Host vs. Join):** Both the Native Desktop Control Center and Web Lobby now greet users cleanly with **"What would you like to do tonight?"** — letting them pick **Host a Watch Party** or **Join a Friend's Party** first (never spinning up an unused Cloudflare tunnel or forcing an empty host tab when someone just wants to join).
+- **Interactive 4-Step First-Time Quick Guide:** Added a skippable, plain-English walkthrough accessible anytime from the Lobby (`How It Works`), Screening Room (`Tools -> Quick Guide`), and Desktop Home screen, and replaced technical jargon across buttons and apps with friendly human language.
+- **Instant Button Feedback Everywhere:** Fixed **"Enable & Publish"** appearing unresponsive when pressed while the Internet link is still starting up or in Wi-Fi mode. All async actions (`Enable & Publish`, `Refresh Link`, `Join Now`, `Copy Invite Link`) now disable while working, show clear live progress (`Publishing…`, `Refreshing…`), and display immediate inline confirmations (`Saved & Published ✓`, `Copied ✓`, or clear guidance).
+- **Dedicated `~/KinoSync Movies` Folder & Best-Connection Stream Fallback:** Auto-creates `~/KinoSync Movies`, lists movies ready inside it for 1-click loading, reports clearly when a room's movie isn't found in the folder yet, and offers instant 1-click fallback to stream live from the member with the fastest connection.
+- **Mobile Permissions, Autoplay & Responsive Phone View:** Fixed CSS cascade so the Social Sidebar spans full 100% width below the stage on phones/tablets, added `100dvh` + safe-area insets, `16px` inputs (preventing iOS auto-zoom), bottom-sheet modals, mobile autoplay **"Tap to Start & Sync Movie"** unlock overlay, and plain-English HTTPS/permission guidance for mobile Mic & Camera.
+- **No Duplicate Tabs:** Added single-instance startup detection so running `kinosync` while already running never opens a second server or duplicate browser tab, and removed silent background auto-launch from `install.sh`.
+- **Eliminated Frequent Disconnects:** Fixed over-aggressive 25-second external tunnel health probes that were prematurely killing healthy `cloudflared` tunnels on brief ISP/NAT hiccups (now requires 4 consecutive failed checks across ~3 minutes), added 20-second native WebSocket protocol `Ping` heartbeats to keep Cloudflare proxies warm, and stabilized client WebSocket dependencies so typing passwords or changing nicknames never drops the connection.
+
 ## [1.0.1] - 2026-12-16
 
 ### Fixed

@@ -1,8 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Check,
   Clock,
+  Copy,
   Film,
   Globe,
+  HelpCircle,
+  KeyRound,
   Lock,
   Play,
   Plus,
@@ -10,9 +14,6 @@ import {
   Trash2,
   Users,
   Wifi,
-  Sparkles,
-  Copy,
-  Check,
 } from 'lucide-react';
 import {
   formatTimecode,
@@ -20,6 +21,7 @@ import {
   ServerStatus,
   WatchHistoryEntry,
 } from '../types';
+import { QuickGuideModal } from './OnboardingGuide';
 
 interface LobbyViewProps {
   status: ServerStatus | null;
@@ -40,19 +42,22 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
   onEnterRoom,
   onRefreshStatus,
 }) => {
+  const [roleChoice, setRoleChoice] = useState<'choose' | 'host' | 'join'>('choose');
+  const [showGuide, setShowGuide] = useState(() => !localStorage.getItem('kinosync_guide_seen'));
   const [rooms, setRooms] = useState<RoomPublicSummary[]>([]);
   const [history, setHistory] = useState<WatchHistoryEntry[]>([]);
-  const [search, setSearch] = useState('');
   const [showCreate, setShowCreate] = useState(false);
-  const [joinSlug, setJoinSlug] = useState('');
   const [copied, setCopied] = useState(false);
+
+  // Join panel state
   const [partyLookupName, setPartyLookupName] = useState('');
   const [partyLookupPass, setPartyLookupPass] = useState('');
-  const [partyLookupMsg, setPartyLookupMsg] = useState('');
-  const [partyLookupBusy, setPartyLookupBusy] = useState(false);
+  const [manualJoinInput, setManualJoinInput] = useState('');
+  const [joinFeedback, setJoinFeedback] = useState<{ text: string; kind: 'info' | 'ok' | 'err' } | null>(null);
+  const [joinBusy, setJoinBusy] = useState(false);
 
   // Create room form
-  const [newName, setNewName] = useState('Friday Movie Night');
+  const [newName, setNewName] = useState('Movie Night');
   const [newCategory, setNewCategory] = useState('Movies');
   const [newEnv, setNewEnv] = useState('cinema');
   const [newVis, setNewVis] = useState<'private' | 'public'>('private');
@@ -78,7 +83,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
 
   useEffect(() => {
     void loadLobby();
-    const id = window.setInterval(loadLobby, 6000);
+    const id = window.setInterval(loadLobby, 8000);
     return () => clearInterval(id);
   }, []);
 
@@ -110,21 +115,59 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
     setHistory((prev) => prev.filter((h) => h.id !== id));
   };
 
+  const handleJoinFriend = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (manualJoinInput.trim()) {
+      const val = manualJoinInput.trim();
+      if (val.startsWith('http://') || val.startsWith('https://')) {
+        setJoinFeedback({ text: 'Opening invite link…', kind: 'ok' });
+        window.location.href = val;
+        return;
+      }
+      onEnterRoom(val);
+      return;
+    }
+
+    if (!partyLookupName.trim() || !partyLookupPass.trim()) {
+      setJoinFeedback({ text: 'Enter both the Party Name and Passphrase, or paste a room link below.', kind: 'err' });
+      return;
+    }
+
+    setJoinBusy(true);
+    setJoinFeedback({ text: 'Searching for your friend\'s party…', kind: 'info' });
+    try {
+      const res = await fetch('/api/rendezvous/resolve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ party_name: partyLookupName, passphrase: partyLookupPass }),
+      });
+      const d = await res.json();
+      if (res.ok && d.party?.url) {
+        setJoinFeedback({ text: `Found "${d.party.room_name}"! Taking you in…`, kind: 'ok' });
+        setTimeout(() => {
+          window.location.href = d.party.url;
+        }, 450);
+      } else {
+        setJoinFeedback({
+          text: d.error || 'Could not find that party yet. Double-check the spelling or ask your friend to share their invite link.',
+          kind: 'err',
+        });
+      }
+    } catch {
+      setJoinFeedback({ text: 'Network hiccup while searching. Try again or paste the link directly.', kind: 'err' });
+    } finally {
+      setJoinBusy(false);
+    }
+  };
+
   const inviteBase = status?.tunnel_url || status?.lan_url || window.location.origin;
   const activeInvite = `${inviteBase.replace(/\/$/, '')}/r/${status?.default_slug || 'screening'}`;
 
   const copyInvite = () => {
     navigator.clipboard.writeText(activeInvite).catch(() => {});
     setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+    setTimeout(() => setCopied(false), 2000);
   };
-
-  const filteredRooms = rooms.filter(
-    (r) =>
-      r.name.toLowerCase().includes(search.toLowerCase()) ||
-      r.category.toLowerCase().includes(search.toLowerCase()) ||
-      r.slug.toLowerCase().includes(search.toLowerCase())
-  );
 
   return (
     <div className="lobby-shell">
@@ -132,58 +175,166 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
         <header className="lobby-header">
           <div className="brand-lockup">
             <div className="brand-mark">
-              <Film size={20} strokeWidth={1.75} />
+              <Film size={18} strokeWidth={1.75} />
             </div>
             <div>
               <div className="brand-title">KinoSync</div>
-              <div className="brand-sub">Virtual Screening Rooms &amp; Zero-Loss Local Movie Sync</div>
+              <div className="brand-sub">Watch movies &amp; hang out together in sync</div>
             </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             {status?.tunnel_url ? (
               <span className="pill pill-ok">
-                <Globe size={13} /> Internet Link Ready
+                <Globe size={12} /> Ready to Share Online
               </span>
             ) : (
               <span className="pill">
-                <Wifi size={13} /> Local / Wi-Fi Mode
+                <Wifi size={12} /> Same Wi-Fi Ready
               </span>
             )}
-
-            <button className="btn btn-sm" onClick={copyInvite} title={activeInvite}>
-              {copied ? <Check size={14} /> : <Copy size={14} />}
-              {copied ? 'Copied Link' : 'Copy Room Link'}
-            </button>
-
-            <button className="btn btn-primary" onClick={() => onEnterRoom(status?.default_slug || 'screening')}>
-              <Play size={14} fill="currentColor" /> Enter Screening Room
+            <button className="btn btn-sm btn-ghost" onClick={() => setShowGuide(true)}>
+              <HelpCircle size={14} /> How It Works
             </button>
           </div>
         </header>
 
-        {/* Identity & Quick Join Row */}
-        <section className="lobby-grid">
-          <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <div>
-                <div style={{ fontWeight: 600, fontSize: 15 }}>Your Lounge Identity</div>
-                <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                  No account required — saved locally for instant re-entry &amp; resume
+        {/* Clear Human First Choice: Host vs Join */}
+        <section style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <div>
+            <h1 style={{ margin: 0, fontSize: 23, fontWeight: 650, letterSpacing: '-0.025em' }}>
+              What would you like to do tonight?
+            </h1>
+            <p style={{ margin: '4px 0 0', fontSize: 13.5, color: 'var(--text-secondary)' }}>
+              Choose whether you&apos;re starting a room for your partner/friends or joining someone else&apos;s room.
+            </p>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 14 }}>
+            <div
+              className="card"
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                justifyContent: 'space-between',
+                gap: 14,
+                borderColor: roleChoice === 'host' ? 'rgba(255,255,255,0.28)' : undefined,
+              }}
+            >
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 16, fontWeight: 650 }}>
+                  <Play size={16} fill="currentColor" /> Host a Watch Party
+                </div>
+                <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+                  Open a screening room on your computer, pick a movie or YouTube video, and invite your partner with a link or Easy Party Code.
                 </div>
               </div>
-              <span className="pill mono" style={{ fontSize: 11 }}>
-                v{status?.version || '1.0.0'}
-              </span>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  className="btn btn-primary"
+                  onClick={() => onEnterRoom(status?.default_slug || 'screening')}
+                >
+                  Open My Screening Room
+                </button>
+                <button
+                  className="btn"
+                  onClick={() => {
+                    setRoleChoice('host');
+                    setShowCreate(true);
+                  }}
+                >
+                  <Plus size={14} /> Custom Room
+                </button>
+                <button className="btn btn-ghost" onClick={copyInvite} title={activeInvite}>
+                  {copied ? <Check size={14} color="var(--ok)" /> : <Copy size={14} />}
+                  {copied ? 'Link Copied!' : 'Copy Link'}
+                </button>
+              </div>
             </div>
 
+            <div
+              className="card"
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                justifyContent: 'space-between',
+                gap: 14,
+                borderColor: roleChoice === 'join' ? 'rgba(255,255,255,0.28)' : undefined,
+              }}
+            >
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 16, fontWeight: 650 }}>
+                  <KeyRound size={16} /> Join a Friend&apos;s Party
+                </div>
+                <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+                  Your friend is hosting? Type the Party Name &amp; Passphrase they picked, or paste the invite link they sent you.
+                </div>
+              </div>
+
+              <form onSubmit={handleJoinFriend} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                  <input
+                    className="input"
+                    placeholder="Party Name (e.g. cozy-cinema)"
+                    value={partyLookupName}
+                    onFocus={() => setRoleChoice('join')}
+                    onChange={(e) => setPartyLookupName(e.target.value)}
+                  />
+                  <input
+                    className="input"
+                    type="password"
+                    placeholder="Shared Passphrase"
+                    value={partyLookupPass}
+                    onFocus={() => setRoleChoice('join')}
+                    onChange={(e) => setPartyLookupPass(e.target.value)}
+                  />
+                </div>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <input
+                    className="input"
+                    placeholder="Or paste an invite link / room code…"
+                    value={manualJoinInput}
+                    onFocus={() => setRoleChoice('join')}
+                    onChange={(e) => setManualJoinInput(e.target.value)}
+                  />
+                  <button type="submit" className="btn btn-primary" disabled={joinBusy}>
+                    {joinBusy ? 'Finding…' : 'Join Now'}
+                  </button>
+                </div>
+                {joinFeedback && (
+                  <div
+                    style={{
+                      fontSize: 12,
+                      color:
+                        joinFeedback.kind === 'ok'
+                          ? 'var(--ok)'
+                          : joinFeedback.kind === 'err'
+                            ? '#ff8085'
+                            : 'var(--text-secondary)',
+                    }}
+                  >
+                    {joinFeedback.text}
+                  </div>
+                )}
+              </form>
+            </div>
+          </div>
+        </section>
+
+        {/* Your Name + Continue Watching Row */}
+        <section className="lobby-grid">
+          <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div style={{ fontWeight: 600, fontSize: 14 }}>Your Display Name</div>
             <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
               <input
                 className="input"
-                style={{ flex: 1, minWidth: 180 }}
+                style={{ flex: 1, minWidth: 170 }}
                 value={profileName}
-                onChange={(e) => onUpdateProfile(e.target.value, profileColor)}
-                placeholder="Your display name..."
+                onChange={(e) => {
+                  localStorage.setItem('kinosync_name_set', '1');
+                  onUpdateProfile(e.target.value, profileColor);
+                }}
+                placeholder="Type your nickname…"
               />
               <div style={{ display: 'flex', gap: 6 }}>
                 {AVATAR_SWATCHES.map((sw) => (
@@ -191,8 +342,8 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                     key={sw}
                     onClick={() => onUpdateProfile(profileName, sw)}
                     style={{
-                      width: 24,
-                      height: 24,
+                      width: 22,
+                      height: 22,
                       borderRadius: '50%',
                       background: sw,
                       border: profileColor === sw ? '2px solid #fff' : '1px solid rgba(255,255,255,0.2)',
@@ -202,99 +353,23 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                 ))}
               </div>
             </div>
-
-            <div style={{ display: 'flex', gap: 8, paddingTop: 4 }}>
-              <input
-                className="input"
-                placeholder="Jump to a room code or slug (e.g. date-night)…"
-                value={joinSlug}
-                onChange={(e) => setJoinSlug(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && joinSlug.trim()) onEnterRoom(joinSlug.trim());
-                }}
-              />
-              <button
-                className="btn"
-                onClick={() => joinSlug.trim() && onEnterRoom(joinSlug.trim())}
-                disabled={!joinSlug.trim()}
-              >
-                Join
-              </button>
-              <button className="btn btn-primary" onClick={() => setShowCreate(true)}>
-                <Plus size={14} /> New Room
-              </button>
-            </div>
-
-            {/* Magic Join Partner's Party via Encrypted Party Name + Passphrase */}
-            <div style={{ paddingTop: 10, borderTop: '1px solid var(--border-subtle)', display: 'flex', flexDirection: 'column', gap: 7 }}>
-              <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)' }}>
-                Join a Partner&apos;s Party (Encrypted Party Code — No Link Needed!)
-              </div>
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                <input
-                  className="input"
-                  style={{ flex: 1, minWidth: 130 }}
-                  placeholder="Party Name (e.g. cozy-cinema)"
-                  value={partyLookupName}
-                  onChange={(e) => setPartyLookupName(e.target.value)}
-                />
-                <input
-                  className="input"
-                  type="password"
-                  style={{ flex: 1, minWidth: 130 }}
-                  placeholder="Passphrase"
-                  value={partyLookupPass}
-                  onChange={(e) => setPartyLookupPass(e.target.value)}
-                />
-                <button
-                  className="btn btn-sm btn-primary"
-                  disabled={partyLookupBusy || !partyLookupName.trim() || !partyLookupPass.trim()}
-                  onClick={async () => {
-                    setPartyLookupBusy(true);
-                    setPartyLookupMsg('Decrypting live tunnel link…');
-                    try {
-                      const res = await fetch('/api/rendezvous/resolve', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ party_name: partyLookupName, passphrase: partyLookupPass }),
-                      });
-                      const d = await res.json();
-                      if (res.ok && d.party?.url) {
-                        setPartyLookupMsg(`Found "${d.party.room_name}" — opening…`);
-                        window.location.href = d.party.url;
-                      } else {
-                        setPartyLookupMsg(d.error || 'Party not found yet — paste link manually.');
-                      }
-                    } catch {
-                      setPartyLookupMsg('Could not check relay — paste link manually.');
-                    } finally {
-                      setPartyLookupBusy(false);
-                    }
-                  }}
-                >
-                  {partyLookupBusy ? 'Finding…' : 'Find Party'}
-                </button>
-              </div>
-              {partyLookupMsg && <div style={{ fontSize: 11.5, color: 'var(--accent)' }}>{partyLookupMsg}</div>}
-            </div>
           </div>
 
-          {/* Continue Watching Vault */}
-          <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 600, fontSize: 15 }}>
-                <Clock size={15} color="var(--accent)" /> Continue Watching
+              <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 600, fontSize: 14 }}>
+                <Clock size={14} /> Continue Watching
               </div>
-              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Auto-saved checkpoints</span>
+              <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>Saved automatically</span>
             </div>
 
             {history.length === 0 ? (
-              <div style={{ fontSize: 13, color: 'var(--text-muted)', padding: '14px 0' }}>
-                Movies and shows you watch appear here automatically so you can pick up at the exact second if disconnected.
+              <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+                Unfinished movies appear here so you never lose your spot if someone gets cut off.
               </div>
             ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 190, overflowY: 'auto' }}>
-                {history.slice(0, 6).map((item) => {
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 7, maxHeight: 170, overflowY: 'auto' }}>
+                {history.slice(0, 5).map((item) => {
                   const pct =
                     item.duration_sec > 0
                       ? Math.min(100, Math.round((item.position_sec / item.duration_sec) * 100))
@@ -307,56 +382,26 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                         alignItems: 'center',
                         justifyContent: 'space-between',
                         gap: 10,
-                        padding: '9px 11px',
+                        padding: '8px 10px',
                         borderRadius: 9,
                         background: 'var(--bg-card)',
-                        border: '1px solid var(--border-subtle)',
                       }}
                     >
                       <div style={{ minWidth: 0, flex: 1 }}>
-                        <div
-                          style={{
-                            fontWeight: 500,
-                            fontSize: 13,
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
+                        <div style={{ fontWeight: 500, fontSize: 12.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                           {item.title}
                         </div>
-                        <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }} className="mono">
+                        <div style={{ fontSize: 11, color: 'var(--text-secondary)' }} className="mono">
                           {formatTimecode(item.position_sec)}
-                          {item.duration_sec > 0 ? ` / ${formatTimecode(item.duration_sec)} • ${pct}%` : ''}
-                          {item.partners.length > 0 ? ` • with ${item.partners.join(', ')}` : ''}
+                          {pct > 0 ? ` • ${pct}%` : ''}
                         </div>
-                        {pct > 0 && (
-                          <div
-                            style={{
-                              height: 3,
-                              borderRadius: 2,
-                              background: 'rgba(255,255,255,0.08)',
-                              marginTop: 5,
-                              overflow: 'hidden',
-                            }}
-                          >
-                            <div style={{ width: `${pct}%`, height: '100%', background: 'var(--accent)' }} />
-                          </div>
-                        )}
                       </div>
-                      <div style={{ display: 'flex', gap: 5 }}>
-                        <button
-                          className="btn btn-sm btn-primary"
-                          onClick={() => onEnterRoom(item.room_slug || 'screening')}
-                        >
+                      <div style={{ display: 'flex', gap: 4 }}>
+                        <button className="btn btn-sm btn-primary" onClick={() => onEnterRoom(item.room_slug || 'screening')}>
                           Resume
                         </button>
-                        <button
-                          className="btn btn-sm btn-ghost"
-                          onClick={() => handleDeleteHistory(item.id)}
-                          title="Remove from history"
-                        >
-                          <Trash2 size={13} />
+                        <button className="btn btn-sm btn-ghost" onClick={() => handleDeleteHistory(item.id)} title="Remove">
+                          <Trash2 size={12} />
                         </button>
                       </div>
                     </div>
@@ -367,136 +412,98 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
           </div>
         </section>
 
-        {/* Active & Public Rooms Lobby */}
-        <section style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <Sparkles size={15} color="var(--accent)" />
-              <span style={{ fontWeight: 600, fontSize: 15 }}>Rooms &amp; Virtual Lounges</span>
-              <span className="pill mono">{filteredRooms.length}</span>
-            </div>
-            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-              <input
-                className="input"
-                style={{ width: 220 }}
-                placeholder="Filter rooms or tags…"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-              />
-              <button className="btn btn-icon" onClick={() => { void loadLobby(); onRefreshStatus(); }} title="Refresh">
-                <RefreshCw size={14} />
+        {/* Existing Rooms */}
+        {rooms.length > 0 && (
+          <section style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span style={{ fontWeight: 600, fontSize: 14 }}>Your Rooms ({rooms.length})</span>
+              <button className="btn btn-sm btn-ghost" onClick={() => { void loadLobby(); onRefreshStatus(); }}>
+                <RefreshCw size={13} /> Refresh
               </button>
             </div>
-          </div>
-
-          <div className="room-list">
-            {filteredRooms.map((r) => (
-              <div key={r.id} className="room-card">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
-                  <div>
+            <div className="room-list">
+              {rooms.map((r) => (
+                <div key={r.id} className="room-card">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                     <div style={{ fontWeight: 600, fontSize: 14 }}>{r.name}</div>
-                    <div style={{ fontSize: 11, color: 'var(--text-muted)' }} className="mono">
-                      /r/{r.slug} • {r.environment.replace('_', ' ')}
-                    </div>
+                    {r.has_password && <Lock size={12} color="var(--text-secondary)" />}
                   </div>
-                  <div style={{ display: 'flex', gap: 5 }}>
-                    {r.has_password && (
-                      <span className="pill" title="Password protected">
-                        <Lock size={11} />
-                      </span>
-                    )}
-                    <span className="pill pill-accent">{r.category}</span>
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                    {r.now_playing ? `Playing: ${r.now_playing}` : 'Ready to start'}
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 2 }}>
+                    <span style={{ fontSize: 12, color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: 5 }}>
+                      <Users size={12} /> {r.viewer_count} in room
+                    </span>
+                    <button className="btn btn-sm btn-primary" onClick={() => onEnterRoom(r.slug)}>
+                      Enter
+                    </button>
                   </div>
                 </div>
-
-                <div style={{ fontSize: 12, color: 'var(--text-secondary)', minHeight: 18 }}>
-                  {r.now_playing ? `Now: ${r.now_playing}` : `Mode: ${r.active_app.replace('_', ' ')}`}
-                </div>
-
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 4 }}>
-                  <span style={{ fontSize: 12, color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: 5 }}>
-                    <Users size={13} /> {r.viewer_count} online • {r.seated_count}/{r.seat_count} seated
-                  </span>
-                  <button className="btn btn-sm btn-primary" onClick={() => onEnterRoom(r.slug)}>
-                    Enter
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        </section>
+              ))}
+            </div>
+          </section>
+        )}
       </div>
 
-      {/* Create Room Modal */}
+      {showGuide && <QuickGuideModal onClose={() => setShowGuide(false)} />}
+
       {showCreate && (
         <div className="modal-backdrop" onClick={() => setShowCreate(false)}>
           <form className="modal-panel" onClick={(e) => e.stopPropagation()} onSubmit={handleCreate}>
-            <div style={{ fontWeight: 700, fontSize: 17 }}>Create Virtual Room</div>
+            <div style={{ fontWeight: 700, fontSize: 16 }}>Create a Custom Screening Room</div>
             <label style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12, color: 'var(--text-secondary)' }}>
               Room Name
               <input className="input" value={newName} onChange={(e) => setNewName(e.target.value)} required />
             </label>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
               <label style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12, color: 'var(--text-secondary)' }}>
-                Virtual Environment
+                Room Vibe
                 <select className="input" value={newEnv} onChange={(e) => setNewEnv(e.target.value)}>
-                  <option value="cinema">35mm Grand Cinema</option>
-                  <option value="living_room">Virtual Living Room</option>
-                  <option value="drive_in">Retro Drive-In Theater</option>
-                  <option value="coffee_shop">Cozy Coffee Shop</option>
-                  <option value="pub">Midnight Pub Lounge</option>
-                  <option value="void">Pure Void (Zero Distraction)</option>
+                  <option value="cinema">Grand Cinema</option>
+                  <option value="living_room">Cozy Living Room</option>
+                  <option value="drive_in">Drive-In Theater</option>
+                  <option value="coffee_shop">Coffee Shop</option>
+                  <option value="pub">Midnight Lounge</option>
+                  <option value="void">Pure Black (Zero Distraction)</option>
                 </select>
               </label>
               <label style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12, color: 'var(--text-secondary)' }}>
-                Category
-                <select className="input" value={newCategory} onChange={(e) => setNewCategory(e.target.value)}>
-                  <option value="Movies">Movies</option>
-                  <option value="Anime">Anime</option>
-                  <option value="Music">Music Lounge</option>
-                  <option value="Coworking">Coworking / Study</option>
-                  <option value="Hangout">Just Chatting</option>
+                Seats
+                <select className="input" value={newSeats} onChange={(e) => setNewSeats(Number(e.target.value))}>
+                  <option value={2}>2 Seats (Just Us)</option>
+                  <option value={4}>4 Seats (Couch)</option>
+                  <option value={8}>8 Seats (Group)</option>
+                  <option value={16}>16 Seats (Party)</option>
                 </select>
               </label>
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
               <label style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12, color: 'var(--text-secondary)' }}>
-                Visibility
-                <select
-                  className="input"
-                  value={newVis}
-                  onChange={(e) => setNewVis(e.target.value as 'private' | 'public')}
-                >
-                  <option value="private">Private (Invite Link Only)</option>
-                  <option value="public">Public (Listed in Lobby)</option>
+                Category
+                <select className="input" value={newCategory} onChange={(e) => setNewCategory(e.target.value)}>
+                  <option value="Movies">Movies</option>
+                  <option value="Anime">Anime</option>
+                  <option value="Music">Music</option>
+                  <option value="Coworking">Study / Work</option>
+                  <option value="Hangout">Hangout</option>
                 </select>
               </label>
               <label style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12, color: 'var(--text-secondary)' }}>
-                Virtual Seats
-                <select
-                  className="input"
-                  value={newSeats}
-                  onChange={(e) => setNewSeats(Number(e.target.value))}
-                >
-                  <option value={2}>2 Seats (Couple Loveseat)</option>
-                  <option value={4}>4 Seats (Couch)</option>
-                  <option value={8}>8 Seats (Theater Row)</option>
-                  <option value={16}>16 Seats (Full Lounge)</option>
+                Privacy
+                <select className="input" value={newVis} onChange={(e) => setNewVis(e.target.value as 'private' | 'public')}>
+                  <option value="private">Private (Invite Only)</option>
+                  <option value="public">Visible in Lobby</option>
                 </select>
               </label>
             </div>
             <label style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12, color: 'var(--text-secondary)' }}>
-              Optional Room Password / PIN
-              <input
-                className="input"
-                value={newPin}
-                onChange={(e) => setNewPin(e.target.value)}
-                placeholder="Leave blank for open invite link"
-              />
+              Optional Room PIN / Password
+              <input className="input" value={newPin} onChange={(e) => setNewPin(e.target.value)} placeholder="Leave empty for open invite link" />
             </label>
             <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
               <input type="checkbox" checked={newKnock} onChange={(e) => setNewKnock(e.target.checked)} />
-              Require guests to knock before entering (Waiting Room)
+              Ask my permission before letting new guests in
             </label>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
               <button type="button" className="btn" onClick={() => setShowCreate(false)}>

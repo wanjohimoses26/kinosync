@@ -57,6 +57,20 @@ pub fn movies_inbox_dir() -> PathBuf {
     p
 }
 
+/// Dedicated user-friendly movies folder (`~/KinoSync Movies`) where anyone can drop
+/// their downloaded movies for automatic Twin-Play detection & instant room loading.
+pub fn movies_library_dir() -> PathBuf {
+    let preferred = dirs::home_dir()
+        .unwrap_or_else(data_dir)
+        .join("KinoSync Movies");
+    if fs::create_dir_all(&preferred).is_ok() {
+        return preferred;
+    }
+    let fallback = data_dir().join("movies");
+    let _ = fs::create_dir_all(&fallback);
+    fallback
+}
+
 pub fn uploads_dir() -> PathBuf {
     let p = data_dir().join("room_drops");
     let _ = fs::create_dir_all(&p);

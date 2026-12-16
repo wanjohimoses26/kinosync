@@ -4,7 +4,8 @@ pub mod sync_engine;
 pub mod virtual_browser;
 
 use crate::config::{
-    current_rss_mb, discover_lan_ip, AppConfig, ShareMode, APP_NAME, APP_VERSION,
+    current_rss_mb, discover_lan_ip, movies_library_dir, AppConfig, ShareMode, APP_NAME,
+    APP_VERSION,
 };
 use crate::db::ProfileRecord;
 use crate::qr;
@@ -83,6 +84,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/rendezvous/configure", post(api_rendezvous_configure))
         .route("/api/rendezvous/resolve", post(api_rendezvous_resolve))
         .route("/api/media/register", post(api_register_host_media))
+        .route("/api/movies-folder", get(api_list_movies_folder))
+        .route("/api/movies-folder/open", post(api_open_movies_folder))
         .route("/api/update/check", get(api_update_check))
         .route("/media/{token}/stream", get(media_stream_raw))
         .route("/media/{token}/download", get(media_download_raw))
@@ -141,6 +144,7 @@ async fn api_status(
         "viewers": viewers,
         "rss_mb": (current_rss_mb() * 10.0).round() / 10.0,
         "is_host_machine": is_host_machine,
+        "movies_folder": movies_library_dir().display().to_string(),
         "vbrowser_available": VirtualBrowserSession::find_browser_binary().is_some(),
         "ffmpeg_available": which_ffmpeg()
     }))
@@ -508,42 +512,80 @@ async fn api_rendezvous_configure(
     };
 
     let slug = state.hub.default_slug.read().await.clone();
+    let lan_url = format!("http://{}:{}/r/{}", discover_lan_ip(), state.port, slug);
     let base_url = if !custom_pub.is_empty() {
         Some(custom_pub)
     } else {
         state.tunnel.current_url()
     };
 
-    if req.enabled {
-        if let Some(base) = base_url {
-            let room_arc = state.hub.get_or_create_room(&slug).await;
-            let (rname, has_pw) = {
-                let r = room_arc.read().await;
-                (r.name.clone(), r.password_hash.is_some())
-            };
-            let full_url = format!("{}/r/{}", base.trim_end_matches('/'), slug);
-            let lan_url = Some(format!("http://{}:{}/r/{}", discover_lan_ip(), state.port, slug));
-            let st = state
-                .rendezvous
-                .publish_if_changed(
-                    &req.party_name,
-                    &req.passphrase,
-                    &relay,
-                    &backup,
-                    &full_url,
-                    lan_url,
-                    &slug,
-                    &rname,
-                    has_pw,
-                    true,
-                )
-                .await;
-            return Json(json!({ "status": st })).into_response();
-        }
+    if !req.enabled {
+        return Json(json!({
+            "ok": true,
+            "status": {
+                "enabled": false,
+                "party_name": req.party_name.trim(),
+                "relay_used": "",
+                "active_relays": [],
+                "state": "idle",
+                "message": "Easy Party Code turned off. You can still share your link or QR code manually.",
+                "last_published_url": null,
+                "last_published_at": null,
+                "retry_after_sec": 0
+            }
+        }))
+        .into_response();
     }
 
-    let st = state.rendezvous.status().await;
-    Json(json!({ "status": st })).into_response()
+    if let Some(base) = base_url {
+        let room_arc = state.hub.get_or_create_room(&slug).await;
+        let (rname, has_pw) = {
+            let r = room_arc.read().await;
+            (r.name.clone(), r.password_hash.is_some())
+        };
+        let full_url = format!("{}/r/{}", base.trim_end_matches('/'), slug);
+        let st = state
+            .rendezvous
+            .publish_if_changed(
+                &req.party_name,
+                &req.passphrase,
+                &relay,
+                &backup,
+                &full_url,
+                Some(lan_url),
+                &slug,
+                &rname,
+                has_pw,
+                true,
+            )
+            .await;
+        return Json(json!({ "ok": st.state == "published", "status": st })).into_response();
+    }
+
+    // Tunnel is still connecting or offline — give clear, immediate feedback instead of silent no-op!
+    let share_mode = state.config.read().await.share_mode;
+    let msg = if share_mode == ShareMode::Offline {
+        "Saved! You're in Same Wi-Fi mode right now — publishing your Wi-Fi link or switch to Internet mode to share online.".to_string()
+    } else {
+        "Saved! Your Internet link is still starting up — your Party Code will publish automatically in a few seconds once ready.".to_string()
+    };
+
+    Json(json!({
+        "ok": true,
+        "pending": true,
+        "status": {
+            "enabled": true,
+            "party_name": req.party_name.trim(),
+            "relay_used": "Waiting for Internet link",
+            "active_relays": [],
+            "state": "pending",
+            "message": msg,
+            "last_published_url": null,
+            "last_published_at": null,
+            "retry_after_sec": 0
+        }
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -825,6 +867,65 @@ async fn api_register_host_media(
     }
 }
 
+async fn api_list_movies_folder(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let dir = movies_library_dir();
+    if !is_local_request(&headers, addr) {
+        return Json(json!({
+            "folder": "~/KinoSync Movies",
+            "files": []
+        }))
+        .into_response();
+    }
+    let mut files = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if !matches!(ext.as_str(), "mp4" | "mkv" | "webm" | "mov" | "m4v" | "avi") {
+                continue;
+            }
+            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            files.push(json!({
+                "file_name": file_name,
+                "path": path.display().to_string(),
+                "size_bytes": size_bytes
+            }));
+        }
+    }
+    Json(json!({
+        "folder": dir.display().to_string(),
+        "files": files
+    }))
+    .into_response()
+}
+
+async fn api_open_movies_folder(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_local_request(&headers, addr) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Host computer only" }))).into_response();
+    }
+    let dir = movies_library_dir();
+    let _ = open::that(&dir);
+    Json(json!({ "ok": true, "folder": dir.display().to_string() })).into_response()
+}
+
 async fn api_update_check() -> impl IntoResponse {
     match updater::check_for_update().await {
         Ok(info) => Json(json!({ "update": info })),
@@ -1091,9 +1192,22 @@ async fn handle_ws_connection(
     });
 
     let write_task = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            if ws_tx.send(msg).await.is_err() {
-                break;
+        let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(20));
+        keepalive.tick().await;
+        loop {
+            tokio::select! {
+                maybe_msg = out_rx.recv() => {
+                    let Some(msg) = maybe_msg else { break; };
+                    if ws_tx.send(msg).await.is_err() {
+                        break;
+                    }
+                }
+                _ = keepalive.tick() => {
+                    // Native WebSocket Ping keeps Cloudflare proxies from dropping idle connections!
+                    if ws_tx.send(Message::Ping(bytes::Bytes::from_static(b"ks"))).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });

@@ -23,17 +23,17 @@ import { RoomSnapshot, ServerStatus } from '../types';
 import { convertToWebVtt } from '../lib/subtitles';
 
 export const KOSMI_APPS = [
-  { id: 'twin_play', name: 'Twin-Play (Local Sync)', desc: 'Both devices play their own 4K local movie in perfect sync — zero upload!', icon: Film },
-  { id: 'virtual_browser', name: 'Shared Virtual Browser', desc: 'Co-browse Netflix, Prime, Crunchyroll, or any website together with Privacy Shield', icon: Globe },
-  { id: 'host_stream', name: 'Host Direct Stream', desc: 'Stream a local movie directly from the host computer when partner lacks the file', icon: HardDrive },
-  { id: 'web_player', name: 'YouTube & Web Video', desc: 'Synced YouTube, Vimeo, direct MP4/WebM links & collaborative DJ queue', icon: Youtube },
-  { id: 'iptv', name: 'IPTV & Live TV Tuner', desc: 'Watch .m3u8 HLS live streams or import an .m3u channel playlist together', icon: Tv },
-  { id: 'screen_share', name: '4K60 Screen Share', desc: 'Uncapped 1080p/4K 60fps screen, window, or tab sharing with system audio', icon: Monitor },
-  { id: 'jukebox', name: 'Music Jukebox', desc: 'Listen to local MP3/FLAC/OGG or web radio streams together in sync', icon: Music },
-  { id: 'whiteboard', name: 'Collaborative Whiteboard', desc: 'Multi-user drawing canvas with pen, highlighter, laser pointer & PNG export', icon: PenTool },
-  { id: 'file_presenter', name: 'File Drop & Presenter', desc: 'Share files/links in the room & flip through photos or PDFs in sync', icon: FolderOpen },
-  { id: 'coworking', name: 'Coworking & Pomodoro', desc: 'Synced focus/break timer, shared watchlist notes & ambient soundscapes', icon: Timer },
-  { id: 'lounge', name: 'Hangout Video Grid', desc: 'Full-stage video & spatial voice lounge when hanging out between movies', icon: Users },
+  { id: 'twin_play', name: 'Watch Local Movie (Best Quality)', desc: 'Both computers play their own movie file in full quality with synced controls', icon: Film },
+  { id: 'web_player', name: 'YouTube, Twitch & Web Video', desc: 'Paste YouTube, Twitch, Vimeo, or video links with a shared Up-Next queue', icon: Youtube },
+  { id: 'virtual_browser', name: 'Browse Websites Together', desc: 'Open Netflix, Prime, Crunchyroll, or any website in one shared window', icon: Globe },
+  { id: 'screen_share', name: 'Share Your Screen or Tab', desc: 'Stream your browser tab, app window, or desktop with full audio', icon: Monitor },
+  { id: 'host_stream', name: 'Stream From Host Computer', desc: 'Watch a movie stored on the host computer even if guests do not have it', icon: HardDrive },
+  { id: 'iptv', name: 'Live TV & Streams', desc: 'Watch live TV streams or load an .m3u channel list together', icon: Tv },
+  { id: 'jukebox', name: 'Music & Radio Lounge', desc: 'Listen to music files, SoundCloud, or online radio together in sync', icon: Music },
+  { id: 'whiteboard', name: 'Shared Whiteboard', desc: 'Draw, sketch, or plan together on a live shared canvas', icon: PenTool },
+  { id: 'file_presenter', name: 'Photos, PDFs & File Drop', desc: 'Share files with the room or flip through photo albums and PDFs together', icon: FolderOpen },
+  { id: 'coworking', name: 'Focus Timer & Watchlist', desc: 'Synced study/work timer and a shared list of movies to watch next', icon: Timer },
+  { id: 'lounge', name: 'Video Hangout Grid', desc: 'Full-screen camera & voice hangout view for chatting between movies', icon: Users },
 ];
 
 export const AppLauncherModal: React.FC<{
@@ -107,8 +107,10 @@ export const InviteModal: React.FC<{
   const [backupRelay, setBackupRelay] = useState('');
   const [customPublicUrl, setCustomPublicUrl] = useState('');
   const [beaconMsg, setBeaconMsg] = useState('');
-  const [beaconState, setBeaconState] = useState<'idle' | 'published' | 'rate_limited' | 'error'>('idle');
+  const [beaconState, setBeaconState] = useState<'idle' | 'pending' | 'published' | 'rate_limited' | 'error'>('idle');
   const [savingBeacon, setSavingBeacon] = useState(false);
+  const [justPublished, setJustPublished] = useState(false);
+  const [rotating, setRotating] = useState(false);
 
   React.useEffect(() => {
     if (!status?.is_host_machine) return;
@@ -136,7 +138,14 @@ export const InviteModal: React.FC<{
   };
 
   const saveAutoLinkBeacon = async (enabled: boolean) => {
+    if (enabled && (!partyName.trim() || !partyPass.trim())) {
+      setBeaconState('error');
+      setBeaconMsg('Please type both a Party Name and a Passphrase first.');
+      return;
+    }
     setSavingBeacon(true);
+    setJustPublished(false);
+    setBeaconMsg(enabled ? 'Saving & publishing your Easy Party Code…' : 'Turning off Easy Party Code…');
     try {
       const res = await fetch('/api/rendezvous/configure', {
         method: 'POST',
@@ -151,10 +160,22 @@ export const InviteModal: React.FC<{
         }),
       });
       const d = await res.json();
+      if (!res.ok) {
+        setBeaconState('error');
+        setBeaconMsg(d.error || 'Only the host computer can change Party Code settings.');
+        return;
+      }
       if (d.status) {
         setBeaconState(d.status.state || 'idle');
-        setBeaconMsg(d.status.message || '');
+        setBeaconMsg(d.status.message || 'Saved!');
+        if (d.status.state === 'published' || d.status.state === 'pending') {
+          setJustPublished(true);
+          setTimeout(() => setJustPublished(false), 3200);
+        }
       }
+    } catch {
+      setBeaconState('error');
+      setBeaconMsg('Could not reach the server. Check your connection or copy the invite link above.');
     } finally {
       setSavingBeacon(false);
     }
@@ -219,18 +240,18 @@ export const InviteModal: React.FC<{
           </div>
         </div>
 
-        {/* Encrypted ntfy.sh Party Code Auto-Publish (Never Text Tunnel Links Again!) */}
+        {/* Easy Party Code (Friendly Plain English + Instant Feedback!) */}
         {status?.is_host_machine && (
           <div className="card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <div style={{ fontWeight: 600, fontSize: 13.5 }}>
-                Auto-Send Link via Encrypted Party Code (ntfy.sh)
+                Easy Party Code (Skip Pasting Links)
               </div>
               <span
                 className={`pill ${
                   beaconState === 'published'
                     ? 'pill-ok'
-                    : beaconState === 'rate_limited'
+                    : beaconState === 'pending' || beaconState === 'rate_limited'
                       ? 'pill-warn'
                       : beaconState === 'error'
                         ? 'pill-danger'
@@ -239,16 +260,18 @@ export const InviteModal: React.FC<{
                 style={{ fontSize: 11 }}
               >
                 {beaconState === 'published'
-                  ? 'Beacon Live'
-                  : beaconState === 'rate_limited'
-                    ? 'Rate Limited'
-                    : beaconState === 'error'
-                      ? 'Manual Fallback'
-                      : 'Optional'}
+                  ? 'Live ✓'
+                  : beaconState === 'pending'
+                    ? 'Saved • Waiting for Link'
+                    : beaconState === 'rate_limited'
+                      ? 'Use Copy Link'
+                      : beaconState === 'error'
+                        ? 'Check Details'
+                        : 'Optional'}
               </span>
             </div>
             <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-              Share just a <strong>Party Name + Passphrase</strong> once. KinoSync encrypts your live tunnel URL with <strong>AES-256-GCM</strong> and pushes updates automatically whenever Cloudflare restarts (rate-limit safe; zero plaintext exposed).
+              Pick a <strong>Party Name + Passphrase</strong> once. Your partner just types those two words under <em>Join a Friend&apos;s Party</em>—your link updates privately in the background.
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
               <input
@@ -266,17 +289,17 @@ export const InviteModal: React.FC<{
               />
             </div>
             <details style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-              <summary style={{ cursor: 'pointer' }}>Custom Relay / Backup Relay / Direct Public IP</summary>
+              <summary style={{ cursor: 'pointer' }}>Advanced Network Options</summary>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginTop: 8 }}>
                 <input
                   className="input"
-                  placeholder="Primary relay (https://ntfy.sh)"
+                  placeholder="Custom relay URL (optional)"
                   value={relayUrl}
                   onChange={(e) => setRelayUrl(e.target.value)}
                 />
                 <input
                   className="input"
-                  placeholder="Backup/Self-hosted ntfy URL"
+                  placeholder="Backup relay URL (optional)"
                   value={backupRelay}
                   onChange={(e) => setBackupRelay(e.target.value)}
                 />
@@ -289,16 +312,44 @@ export const InviteModal: React.FC<{
                 onChange={(e) => setCustomPublicUrl(e.target.value)}
               />
             </details>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-              <span style={{ fontSize: 11.5, color: beaconState === 'rate_limited' ? 'var(--warn)' : 'var(--text-secondary)' }}>
-                {beaconMsg || 'Partner joins from KinoSync Lobby or GitHub Magic Portal.'}
-              </span>
+            {beaconMsg && (
+              <div
+                style={{
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  fontSize: 12,
+                  background:
+                    beaconState === 'published'
+                      ? 'var(--ok-soft)'
+                      : beaconState === 'error'
+                        ? 'var(--danger-soft)'
+                        : 'rgba(255,255,255,0.05)',
+                  color:
+                    beaconState === 'published'
+                      ? '#5cd89b'
+                      : beaconState === 'error'
+                        ? '#ff8085'
+                        : 'var(--text-primary)',
+                }}
+              >
+                {beaconMsg}
+              </div>
+            )}
+            <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 8 }}>
               <button
                 className="btn btn-sm btn-primary"
-                disabled={savingBeacon || !partyName.trim() || !partyPass.trim()}
+                disabled={savingBeacon}
                 onClick={() => void saveAutoLinkBeacon(true)}
               >
-                {savingBeacon ? 'Encrypting…' : 'Enable & Publish'}
+                {savingBeacon ? (
+                  'Publishing…'
+                ) : justPublished ? (
+                  <>
+                    <Check size={13} /> Saved &amp; Published!
+                  </>
+                ) : (
+                  'Enable & Publish'
+                )}
               </button>
             </div>
           </div>
@@ -316,10 +367,18 @@ export const InviteModal: React.FC<{
             }}
           >
             <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-              Cloudflare tunnel acting slow? Rotate to a fresh edge link without stopping the movie.
+              Internet link feeling slow? Refresh it cleanly without stopping your movie.
             </span>
-            <button className="btn btn-sm" onClick={onRotateTunnel}>
-              <RefreshCw size={13} /> New Tunnel Link
+            <button
+              className="btn btn-sm"
+              disabled={rotating}
+              onClick={() => {
+                setRotating(true);
+                onRotateTunnel();
+                setTimeout(() => setRotating(false), 3500);
+              }}
+            >
+              <RefreshCw size={13} /> {rotating ? 'Refreshing…' : 'Refresh Link'}
             </button>
           </div>
         )}

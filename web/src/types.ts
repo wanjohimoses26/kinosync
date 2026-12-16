@@ -246,6 +246,7 @@ export interface ServerStatus {
   viewers: number;
   rss_mb: number;
   is_host_machine: boolean;
+  movies_folder?: string;
   vbrowser_available: boolean;
   ffmpeg_available: boolean;
 }

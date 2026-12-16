@@ -1,6 +1,6 @@
 [package]
 name = "kinosync"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 description = "KinoSync — High-efficiency Kosmi-style watch party, virtual lounge, and zero-loss dual-local movie sync with native desktop GUI and Cloudflare tunnel resilience"
 license = "MIT"

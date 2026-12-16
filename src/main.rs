@@ -217,6 +217,28 @@ fn main() {
         cfg.named_tunnel_token = tok;
     }
 
+    // Single-instance check: if KinoSync is already running on this computer,
+    // never spawn a duplicate server or second browser tab!
+    if args.port.is_none() {
+        if let Some(existing) = config::read_runtime_state() {
+            let health_url = format!("{}/api/health", existing.local_url);
+            let alive = std::net::TcpStream::connect_timeout(
+                &format!("127.0.0.1:{}", existing.port).parse().unwrap(),
+                std::time::Duration::from_millis(250),
+            )
+            .is_ok();
+            if alive {
+                let _ = health_url;
+                let room_url = format!("{}/r/{}", existing.local_url, existing.active_room_slug);
+                println!("KinoSync is already running (PID {}). Opening {}", existing.pid, room_url);
+                if !args.no_open && has_graphical_display() {
+                    gui::window_launcher::open_screening_room_window(&room_url);
+                }
+                return;
+            }
+        }
+    }
+
     let db_path = data_dir().join("vault.sqlite");
     let db = VaultDb::open(&db_path).expect("Failed to open KinoSync SQLite vault");
     let hub = RoomHub::new(db, &cfg);
@@ -253,15 +275,17 @@ fn main() {
             .await;
         });
 
-        // Start supervised Cloudflare Tunnel (or Offline mode)
-        state
-            .tunnel
-            .start(
-                cfg.share_mode,
-                cfg.named_tunnel_token.clone(),
-                cfg.named_tunnel_url.clone(),
-            )
-            .await;
+        // In CLI mode start hosting immediately; in GUI mode let the user choose Host vs Join first!
+        if args.cli || !has_graphical_display() {
+            state
+                .tunnel
+                .start(
+                    cfg.share_mode,
+                    cfg.named_tunnel_token.clone(),
+                    cfg.named_tunnel_url.clone(),
+                )
+                .await;
+        }
 
         // Wire Tunnel events -> Room P2P broadcast + Encrypted Multi-Relay Party Code auto-publish + Runtime state file
         let ev_state = state.clone();
@@ -339,16 +363,17 @@ fn main() {
         (port, state)
     });
 
-    // Auto-open the Screening Room in the user's browser/app window right after startup
-    if cfg.auto_open_room && !args.no_open && has_graphical_display() {
-        let open_url = format!("http://127.0.0.1:{bound_port}/r/screening");
+    let use_gui = !args.cli && has_graphical_display();
+
+    // In CLI mode, auto-open the room right away unless --no-open is set.
+    // In GUI mode, the Welcome screen asks Host vs Join first so joiners aren't dumped into an empty Host tab!
+    if !use_gui && cfg.auto_open_room && !args.no_open && has_graphical_display() {
+        let open_url = format!("http://127.0.0.1:{bound_port}/");
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(450));
             gui::window_launcher::open_screening_room_window(&open_url);
         });
     }
-
-    let use_gui = !args.cli && has_graphical_display();
     if use_gui {
         let gui_state = state.clone();
         let gui_cfg = cfg.clone();

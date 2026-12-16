@@ -268,8 +268,9 @@ impl TunnelSupervisor {
         };
         let mut edge_registered = false;
         let mut marked_ready = false;
+        let mut consecutive_probe_fails: u32 = 0;
         let started_at = Instant::now();
-        let mut health_tick = tokio::time::interval(Duration::from_secs(25));
+        let mut health_tick = tokio::time::interval(Duration::from_secs(45));
         health_tick.tick().await;
 
         loop {
@@ -328,11 +329,17 @@ impl TunnelSupervisor {
                             return MonitorOutcome::Disconnected("Timed out waiting for Cloudflare tunnel URL".to_string());
                         }
                     } else if marked_ready {
-                        // Lightweight reachability probe of our own /api/health through the tunnel
+                        // Gentle reachability check: NEVER kill a working tunnel on a single brief ISP/hairpin hiccup!
+                        // Require 4 consecutive failed probes (~3 minutes down) before rotating automatically.
                         if let Some(ref url) = discovered_url {
-                            if !probe_tunnel_health(url).await {
-                                let _ = child.kill().await;
-                                return MonitorOutcome::Disconnected("Tunnel health probe failed; rotating".to_string());
+                            if probe_tunnel_health(url).await {
+                                consecutive_probe_fails = 0;
+                            } else {
+                                consecutive_probe_fails += 1;
+                                if consecutive_probe_fails >= 4 {
+                                    let _ = child.kill().await;
+                                    return MonitorOutcome::Disconnected("Internet link became unreachable; creating a fresh link".to_string());
+                                }
                             }
                         }
                     }

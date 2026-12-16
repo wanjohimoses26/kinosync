@@ -53,6 +53,7 @@ import { SeatsBar } from './SeatsBar';
 import { SocialSidebar } from './SocialSidebar';
 import { AppLauncherModal, InviteModal, RoomSettingsModal, SubtitleModal } from './AppModals';
 import { MovieTransferModal } from './MovieTransferModal';
+import { QuickGuideModal } from './OnboardingGuide';
 import { parseWebMediaSource, WebEmbedStage } from './YouTubeSyncPlayer';
 import {
   CoworkingStage,
@@ -104,6 +105,7 @@ export const RoomView: React.FC<RoomViewProps> = ({
   const [tunnelUrl, setTunnelUrl] = useState<string | null>(status?.tunnel_url || null);
   const [passwordGate, setPasswordGate] = useState<string | null>(null);
   const [passwordInput, setPasswordInput] = useState(initialPassword || '');
+  const [submittedPassword, setSubmittedPassword] = useState(initialPassword || '');
   const [knockWaiting, setKnockWaiting] = useState(false);
   const [kickedMsg, setKickedMsg] = useState<string | null>(null);
 
@@ -121,6 +123,8 @@ export const RoomView: React.FC<RoomViewProps> = ({
   const [localFileName, setLocalFileName] = useState<string | null>(null);
   const [localAudioWarning, setLocalAudioWarning] = useState<string | null>(null);
   const [useHostRemux, setUseHostRemux] = useState(false);
+  const [libraryMovies, setLibraryMovies] = useState<{ file_name: string; path: string; size_bytes: number }[]>([]);
+  const [libraryFolder, setLibraryFolder] = useState<string>('~/KinoSync Movies');
   const [dragOver, setDragOver] = useState(false);
   const [webUrlInput, setWebUrlInput] = useState('');
 
@@ -129,6 +133,7 @@ export const RoomView: React.FC<RoomViewProps> = ({
   const [duration, setDuration] = useState(0);
   const [volume, setVolume] = useState(1);
   const [muted, setMuted] = useState(false);
+  const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const [driftMs, setDriftMs] = useState(0);
   const [controlsVisible, setControlsVisible] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -171,6 +176,7 @@ export const RoomView: React.FC<RoomViewProps> = ({
   const [showSubtitles, setShowSubtitles] = useState(false);
   const [showMovieTransfer, setShowMovieTransfer] = useState(false);
   const [showMoreMenu, setShowMoreMenu] = useState(false);
+  const [showGuide, setShowGuide] = useState(false);
   const [showProfileModal, setShowProfileModal] = useState(
     () => !localStorage.getItem('kinosync_name_set')
   );
@@ -260,9 +266,12 @@ export const RoomView: React.FC<RoomViewProps> = ({
       }
 
       if (playing && v.paused) {
-        v.play().catch(() => {});
+        v.play()
+          .then(() => setAutoplayBlocked(false))
+          .catch(() => setAutoplayBlocked(true));
       } else if (!playing && !v.paused) {
         v.pause();
+        setAutoplayBlocked(false);
       }
       window.setTimeout(() => {
         suppressSyncEmitRef.current = false;
@@ -330,7 +339,7 @@ export const RoomView: React.FC<RoomViewProps> = ({
         name: displayNameRef.current,
         color: avatarColorRef.current,
       });
-      if (passwordInput) params.set('password', passwordInput);
+      if (submittedPassword) params.set('password', submittedPassword);
       const url = `${proto}//${window.location.host}/ws/${encodeURIComponent(slug)}?${params.toString()}`;
       const ws = new WebSocket(url);
       wsRef.current = ws;
@@ -603,7 +612,7 @@ export const RoomView: React.FC<RoomViewProps> = ({
           const check = await fetch(`/api/rooms/${encodeURIComponent(slug)}/verify`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ password: passwordInput || null }),
+            body: JSON.stringify({ password: submittedPassword || null }),
           });
           if (check.status === 401 || check.status === 429) {
             const d = await check.json().catch(() => ({}));
@@ -629,7 +638,22 @@ export const RoomView: React.FC<RoomViewProps> = ({
       if (checkpointTimer) clearInterval(checkpointTimer);
       wsRef.current?.close();
     };
-  }, [slug, userId, passwordInput, applyRemotePlayback, pushToast, pushReaction]);
+  }, [slug, userId, submittedPassword, applyRemotePlayback, pushToast, pushReaction]);
+
+  // Load ~/KinoSync Movies library on Host computer for 1-click auto-match & fallback!
+  const refreshMoviesFolder = useCallback(() => {
+    fetch('/api/movies-folder')
+      .then((r) => r.json())
+      .then((d) => {
+        if (d.folder) setLibraryFolder(d.folder);
+        if (Array.isArray(d.files)) setLibraryMovies(d.files);
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    refreshMoviesFolder();
+  }, [refreshMoviesFolder]);
 
   // Load bookmarks whenever media changes
   useEffect(() => {
@@ -748,30 +772,66 @@ export const RoomView: React.FC<RoomViewProps> = ({
     [duration, emitSync]
   );
 
-  // Voice / Cam / 4K60 Screen Share Controls
+  // Voice / Cam / 4K60 Screen Share Controls (with clear mobile permission guidance!)
+  const explainMediaError = useCallback(
+    (err: unknown, device: 'Microphone' | 'Camera' | 'Screen Share') => {
+      if (!window.isSecureContext || !navigator.mediaDevices) {
+        pushToast(
+          `${device} needs an HTTPS link on mobile/browsers. Open the room using the Internet (HTTPS) invite link instead of http://.`,
+          'warn'
+        );
+        return;
+      }
+      const name = (err as { name?: string })?.name || '';
+      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+        pushToast(
+          `${device} permission was blocked. Tap the lock/settings icon in your browser address bar to allow ${device.toLowerCase()}, then tap again.`,
+          'warn'
+        );
+      } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+        pushToast(`No ${device.toLowerCase()} detected on this device.`, 'error');
+      } else if (name === 'NotReadableError') {
+        pushToast(`${device} is currently being used by another app.`, 'warn');
+      } else {
+        pushToast(`Could not start ${device.toLowerCase()}. Please allow browser permission and try again.`, 'warn');
+      }
+    },
+    [pushToast]
+  );
+
   const toggleMic = useCallback(async () => {
     const nextMuted = !micMuted;
+    if (!nextMuted && (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia)) {
+      explainMediaError(null, 'Microphone');
+      return;
+    }
     try {
       await meshRef.current?.enableMicrophone(!nextMuted);
       setLocalAvStream(meshRef.current?.getLocalStream() || null);
       setMicMuted(nextMuted);
       sendEvent({ type: 'media_presence', mic_muted: nextMuted });
-    } catch {
-      pushToast('Microphone permission denied or no mic found.', 'error');
+      pushToast(nextMuted ? 'Microphone muted' : 'Microphone live', 'ok');
+    } catch (err) {
+      explainMediaError(err, 'Microphone');
     }
-  }, [micMuted, sendEvent, pushToast]);
+  }, [micMuted, sendEvent, pushToast, explainMediaError]);
 
   const toggleCam = useCallback(async () => {
     const nextOn = !camOn;
+    if (nextOn && (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia)) {
+      explainMediaError(null, 'Camera');
+      return;
+    }
     try {
       await meshRef.current?.enableCamera(nextOn);
       setLocalAvStream(meshRef.current?.getLocalStream() || null);
       setCamOn(nextOn);
       sendEvent({ type: 'media_presence', cam_on: nextOn });
-    } catch {
-      pushToast('Camera permission denied or no webcam found.', 'error');
+      pushToast(nextOn ? 'Camera turned on' : 'Camera turned off', 'ok');
+    } catch (err) {
+      explainMediaError(err, 'Camera');
     }
-  }, [camOn, sendEvent, pushToast]);
+  }, [camOn, sendEvent, pushToast, explainMediaError]);
 
   const toggleScreenShare = async () => {
     if (screenSharing) {
@@ -779,6 +839,10 @@ export const RoomView: React.FC<RoomViewProps> = ({
       setLocalScreenStream(null);
       setScreenSharing(false);
       sendEvent({ type: 'media_presence', screen_sharing: false });
+      return;
+    }
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      pushToast('Screen sharing is supported on desktop browsers (mobile browsers restrict system screen capture).', 'warn');
       return;
     }
     try {
@@ -789,8 +853,8 @@ export const RoomView: React.FC<RoomViewProps> = ({
         sendEvent({ type: 'switch_app', app: 'screen_share', title: `${displayName}'s Screen` });
         sendEvent({ type: 'media_presence', screen_sharing: true });
       }
-    } catch {
-      pushToast('Screen share canceled.', 'info');
+    } catch (err) {
+      explainMediaError(err, 'Screen Share');
     }
   };
 
@@ -959,6 +1023,7 @@ export const RoomView: React.FC<RoomViewProps> = ({
           style={{ maxWidth: 400 }}
           onSubmit={(e) => {
             e.preventDefault();
+            setSubmittedPassword(passwordInput);
             setPasswordGate(null);
           }}
         >
@@ -1040,7 +1105,7 @@ export const RoomView: React.FC<RoomViewProps> = ({
             <ArrowLeft size={16} />
           </button>
           <div style={{ minWidth: 0, display: 'flex', alignItems: 'center', gap: 9 }}>
-            <span style={{ fontWeight: 600, fontSize: 13.5, letterSpacing: '-0.01em', whiteSpace: 'nowrap' }}>
+            <span className="topbar-room-name" style={{ fontWeight: 600, fontSize: 13.5, letterSpacing: '-0.01em', whiteSpace: 'nowrap' }}>
               {room.name}
             </span>
             {wsConnected ? (
@@ -1084,49 +1149,13 @@ export const RoomView: React.FC<RoomViewProps> = ({
           <button className="btn btn-sm btn-ghost" onClick={() => setShowSubtitles(true)} title="Shared Room Subtitles">
             <Subtitles size={13} /> <span className="topbar-label-md">{room.media.subtitle_name ? 'Subs On' : 'Subs'}</span>
           </button>
-          <div style={{ position: 'relative' }}>
-            <button
-              className={`btn btn-sm ${showMoreMenu ? 'btn-active' : 'btn-ghost'}`}
-              onClick={() => setShowMoreMenu((v) => !v)}
-              title="Theater Tools (Break Timer, 3-2-1 Countdown, Couch Layout)"
-            >
-              <Sparkles size={13} /> <span className="topbar-label-md">Tools</span>
-            </button>
-            {showMoreMenu && (
-              <div className="popover-menu" style={{ position: 'fixed', top: 52, right: 16, zIndex: 85 }}>
-                <button
-                  className="btn btn-sm btn-ghost"
-                  style={{ justifyContent: 'flex-start' }}
-                  onClick={() => {
-                    sendEvent({ type: 'start_countdown', seconds: 3 });
-                    setShowMoreMenu(false);
-                  }}
-                >
-                  <Sparkles size={13} /> 3-2-1 Curtain Countdown
-                </button>
-                <button
-                  className="btn btn-sm btn-ghost"
-                  style={{ justifyContent: 'flex-start' }}
-                  onClick={() => {
-                    sendEvent({ type: 'start_break', minutes: 3, label: 'Popcorn & Snack Break' });
-                    setShowMoreMenu(false);
-                  }}
-                >
-                  <Coffee size={13} /> 3-Min Popcorn Break
-                </button>
-                <button
-                  className="btn btn-sm btn-ghost"
-                  style={{ justifyContent: 'flex-start' }}
-                  onClick={() => {
-                    setStageLayout((l) => (l === 'cinema' ? 'couch' : 'cinema'));
-                    setShowMoreMenu(false);
-                  }}
-                >
-                  <Columns size={13} /> {stageLayout === 'cinema' ? 'Couch Side-by-Side' : 'Cinema Widescreen'}
-                </button>
-              </div>
-            )}
-          </div>
+          <button
+            className={`btn btn-sm ${showMoreMenu ? 'btn-active' : 'btn-ghost'}`}
+            onClick={() => setShowMoreMenu((v) => !v)}
+            title="Theater Tools (Break Timer, 3-2-1 Countdown, Couch Layout, Quick Guide)"
+          >
+            <Sparkles size={13} /> <span className="topbar-label-md">Tools</span>
+          </button>
         </div>
 
         {/* Right Utility Actions */}
@@ -1169,6 +1198,57 @@ export const RoomView: React.FC<RoomViewProps> = ({
           </button>
         </div>
       </header>
+
+      {showMoreMenu && (
+        <>
+          <div
+            onClick={() => setShowMoreMenu(false)}
+            style={{ position: 'fixed', inset: 0, zIndex: 84, background: 'transparent' }}
+          />
+          <div className="popover-menu" style={{ position: 'fixed', top: 52, right: 16, zIndex: 85 }}>
+            <button
+              className="btn btn-sm btn-ghost"
+              style={{ justifyContent: 'flex-start' }}
+              onClick={() => {
+                sendEvent({ type: 'start_countdown', seconds: 3 });
+                setShowMoreMenu(false);
+              }}
+            >
+              <Sparkles size={13} /> 3-2-1 Curtain Countdown
+            </button>
+            <button
+              className="btn btn-sm btn-ghost"
+              style={{ justifyContent: 'flex-start' }}
+              onClick={() => {
+                sendEvent({ type: 'start_break', minutes: 3, label: 'Popcorn & Snack Break' });
+                setShowMoreMenu(false);
+              }}
+            >
+              <Coffee size={13} /> 3-Min Popcorn Break
+            </button>
+            <button
+              className="btn btn-sm btn-ghost"
+              style={{ justifyContent: 'flex-start' }}
+              onClick={() => {
+                setStageLayout((l) => (l === 'cinema' ? 'couch' : 'cinema'));
+                setShowMoreMenu(false);
+              }}
+            >
+              <Columns size={13} /> {stageLayout === 'cinema' ? 'Couch Side-by-Side' : 'Cinema Widescreen'}
+            </button>
+            <button
+              className="btn btn-sm btn-ghost"
+              style={{ justifyContent: 'flex-start' }}
+              onClick={() => {
+                setShowGuide(true);
+                setShowMoreMenu(false);
+              }}
+            >
+              <Sparkles size={13} /> Quick Guide / Tutorial
+            </button>
+          </div>
+        </>
+      )}
 
       {/* Main Workspace */}
       <div className="room-body">
@@ -1485,54 +1565,141 @@ export const RoomView: React.FC<RoomViewProps> = ({
                     />
                   ) : (
                     <div className={`theater-empty-stage ${dragOver ? 'drag-over' : ''}`}>
-                      {activeApp === 'twin_play' && (
-                        <>
-                          <div className="theater-eyebrow">Screening Stage • Local Sync</div>
-                          <h2 className="theater-headline">Drop a film to begin</h2>
-                          <p className="theater-sub">
-                            Play directly off your drive in original quality — play, pause &amp; seek stay locked with everyone in the room.
-                          </p>
-                          <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', justifyContent: 'center' }}>
-                            <label className="btn btn-primary" style={{ padding: '10px 18px', fontSize: 13.5 }}>
-                              <FolderOpen size={15} /> Open Local Movie
-                              <input
-                                type="file"
-                                accept="video/*,.mkv,.mp4,.webm,.mov,.m4v,.avi"
-                                style={{ display: 'none' }}
-                                onChange={(e) => {
-                                  const f = e.target.files?.[0];
-                                  if (f) void handleSelectLocalMovie(f);
-                                }}
-                              />
-                            </label>
-                            <button className="btn" style={{ padding: '10px 15px' }} onClick={() => setShowMovieTransfer(true)}>
-                              Send / Download Copy
-                            </button>
-                          </div>
-                          {room.file_match.ready_count > 0 && (
-                            <div style={{ fontSize: 12, color: 'var(--ok)' }} className="mono">
-                              {room.file_match.message}
+                      {activeApp === 'twin_play' && (() => {
+                        const roomMovie = room.media.title;
+                        const bestStreamer = [...room.participants]
+                          .filter((p) => p.local_file || (p.role === 'host' && hostToken))
+                          .sort((a, b) => (a.rtt_ms || 999) - (b.rtt_ms || 999))[0];
+                        const folderMatch = roomMovie
+                          ? libraryMovies.find(
+                              (f) => f.file_name.toLowerCase() === roomMovie.toLowerCase()
+                            )
+                          : null;
+
+                        return (
+                          <>
+                            <div className="theater-eyebrow">Screening Stage • Local Sync</div>
+                            <h2 className="theater-headline">
+                              {roomMovie ? `Load "${roomMovie}"` : 'Drop a film to begin'}
+                            </h2>
+                            <p className="theater-sub">
+                              {roomMovie && !folderMatch
+                                ? `We didn't find "${roomMovie}" in your ${libraryFolder} folder yet. Move it there, open it from another folder, or stream live from ${bestStreamer ? bestStreamer.display_name : 'the host'} instead.`
+                                : 'Play directly off your drive in original quality — Play, Pause & Seek stay locked with everyone in the room.'}
+                            </p>
+
+                            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', justifyContent: 'center' }}>
+                              {folderMatch && isLocalHost ? (
+                                <button
+                                  className="btn btn-primary"
+                                  style={{ padding: '10px 18px', fontSize: 13.5 }}
+                                  onClick={async () => {
+                                    const res = await fetch('/api/media/register', {
+                                      method: 'POST',
+                                      headers: { 'Content-Type': 'application/json' },
+                                      body: JSON.stringify({ slug, path: folderMatch.path }),
+                                    });
+                                    if (res.ok) pushToast(`Loaded "${folderMatch.file_name}" from KinoSync Movies!`, 'ok');
+                                  }}
+                                >
+                                  <Play size={15} fill="currentColor" /> Load Found Match From Movies Folder
+                                </button>
+                              ) : (
+                                <label className="btn btn-primary" style={{ padding: '10px 18px', fontSize: 13.5 }}>
+                                  <FolderOpen size={15} /> Open Local Movie
+                                  <input
+                                    type="file"
+                                    accept="video/*,.mkv,.mp4,.webm,.mov,.m4v,.avi"
+                                    style={{ display: 'none' }}
+                                    onChange={(e) => {
+                                      const f = e.target.files?.[0];
+                                      if (f) void handleSelectLocalMovie(f);
+                                    }}
+                                  />
+                                </label>
+                              )}
+
+                              {hostToken && (
+                                <button
+                                  className="btn"
+                                  style={{ padding: '10px 15px' }}
+                                  onClick={() => {
+                                    sendEvent({ type: 'switch_app', app: 'host_stream' });
+                                    pushToast(
+                                      `Streaming live from ${bestStreamer ? bestStreamer.display_name : 'Host'} (best connection)!`,
+                                      'ok'
+                                    );
+                                  }}
+                                >
+                                  Stream From {bestStreamer ? bestStreamer.display_name : 'Host'} Instead
+                                </button>
+                              )}
+
+                              {isLocalHost && (
+                                <button
+                                  className="btn btn-ghost"
+                                  onClick={() => {
+                                    fetch('/api/movies-folder/open', { method: 'POST' }).catch(() => {});
+                                    pushToast(`Opened ${libraryFolder} — drop movies there anytime!`, 'info');
+                                  }}
+                                >
+                                  Open Movies Folder
+                                </button>
+                              )}
                             </div>
-                          )}
-                          <div className="quick-source-dock">
-                            <button className="btn btn-sm btn-ghost" onClick={() => sendEvent({ type: 'switch_app', app: 'web_player' })}>
-                              <Youtube size={13} /> YouTube / Twitch / URL
-                            </button>
-                            <button className="btn btn-sm btn-ghost" onClick={() => sendEvent({ type: 'switch_app', app: 'virtual_browser' })}>
-                              Virtual Browser
-                            </button>
-                            <button className="btn btn-sm btn-ghost" onClick={() => sendEvent({ type: 'switch_app', app: 'screen_share' })}>
-                              <Monitor size={13} /> Share Browser / Screen
-                            </button>
-                            <button className="btn btn-sm btn-ghost" onClick={() => sendEvent({ type: 'switch_app', app: 'iptv' })}>
-                              IPTV
-                            </button>
-                            <button className="btn btn-sm btn-ghost" onClick={() => sendEvent({ type: 'switch_app', app: 'whiteboard' })}>
-                              <PenTool size={13} /> Whiteboard
-                            </button>
-                          </div>
-                        </>
-                      )}
+
+                            {/* Quick list of movies already sitting in ~/KinoSync Movies */}
+                            {isLocalHost && libraryMovies.length > 0 && (
+                              <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
+                                <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                                  Ready in {libraryFolder} ({libraryMovies.length}):
+                                </div>
+                                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, justifyContent: 'center' }}>
+                                  {libraryMovies.slice(0, 6).map((m) => (
+                                    <button
+                                      key={m.path}
+                                      className="btn btn-sm"
+                                      onClick={async () => {
+                                        const res = await fetch('/api/media/register', {
+                                          method: 'POST',
+                                          headers: { 'Content-Type': 'application/json' },
+                                          body: JSON.stringify({ slug, path: m.path }),
+                                        });
+                                        if (res.ok) pushToast(`Loaded "${m.file_name}" into room!`, 'ok');
+                                      }}
+                                    >
+                                      <Film size={12} /> {m.file_name} ({formatBytes(m.size_bytes)})
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            {room.file_match.ready_count > 0 && (
+                              <div style={{ fontSize: 12, color: 'var(--ok)' }} className="mono">
+                                {room.file_match.message}
+                              </div>
+                            )}
+                            <div className="quick-source-dock">
+                              <button className="btn btn-sm btn-ghost" onClick={() => sendEvent({ type: 'switch_app', app: 'web_player' })}>
+                                <Youtube size={13} /> YouTube / Twitch / URL
+                              </button>
+                              <button className="btn btn-sm btn-ghost" onClick={() => sendEvent({ type: 'switch_app', app: 'virtual_browser' })}>
+                                Browse Websites
+                              </button>
+                              <button className="btn btn-sm btn-ghost" onClick={() => sendEvent({ type: 'switch_app', app: 'screen_share' })}>
+                                <Monitor size={13} /> Share Screen / Tab
+                              </button>
+                              <button className="btn btn-sm btn-ghost" onClick={() => sendEvent({ type: 'switch_app', app: 'iptv' })}>
+                                Live TV
+                              </button>
+                              <button className="btn btn-sm btn-ghost" onClick={() => sendEvent({ type: 'switch_app', app: 'whiteboard' })}>
+                                <PenTool size={13} /> Whiteboard
+                              </button>
+                            </div>
+                          </>
+                        );
+                      })()}
 
                       {activeApp === 'host_stream' && (
                         <>
@@ -1622,6 +1789,41 @@ export const RoomView: React.FC<RoomViewProps> = ({
                           Fix Audio via FFmpeg
                         </button>
                       )}
+                    </div>
+                  )}
+
+                  {/* Mobile Autoplay Unlock Overlay (iOS Safari / Android Chrome require 1 tap!) */}
+                  {autoplayBlocked && (
+                    <div
+                      style={{
+                        position: 'absolute',
+                        inset: 0,
+                        background: 'rgba(6, 7, 10, 0.72)',
+                        display: 'grid',
+                        placeItems: 'center',
+                        zIndex: 28,
+                      }}
+                    >
+                      <button
+                        className="btn btn-primary"
+                        style={{ padding: '14px 24px', fontSize: 15, borderRadius: 99 }}
+                        onClick={() => {
+                          const v = videoRef.current;
+                          if (v) {
+                            v.play()
+                              .then(() => setAutoplayBlocked(false))
+                              .catch(() => {
+                                v.muted = true;
+                                setMuted(true);
+                                v.play().finally(() => setAutoplayBlocked(false));
+                              });
+                          } else {
+                            setAutoplayBlocked(false);
+                          }
+                        }}
+                      >
+                        <Play size={16} fill="currentColor" /> Tap to Start &amp; Sync Movie
+                      </button>
                     </div>
                   )}
 
@@ -2123,6 +2325,8 @@ export const RoomView: React.FC<RoomViewProps> = ({
           onClose={() => setShowMovieTransfer(false)}
         />
       )}
+
+      {showGuide && <QuickGuideModal onClose={() => setShowGuide(false)} />}
 
       {showProfileModal && (
         <div className="modal-backdrop" onClick={() => setShowProfileModal(false)}>
