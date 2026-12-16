@@ -67,7 +67,6 @@ impl TunnelSupervisor {
     pub fn current_url(&self) -> Option<String> {
         match self.current_status() {
             TunnelStatus::Ready { url, .. } => Some(url),
-            TunnelStatus::VerifyingDns { url } => Some(url),
             _ => None,
         }
     }
@@ -187,10 +186,12 @@ impl TunnelSupervisor {
                 self.spawn_and_monitor_cloudflare(bin, &named_token, &named_url, restarts, &mut cmd_rx)
                     .await
             } else {
-                let provider = if ssh_backup_idx % 2 == 0 {
-                    BackupProvider::LocalhostRun
-                } else {
+                // Serveo is primary backup (fast full JS/CSS + WebSockets, zero free-tier stalling);
+                // localhost.run is only a last-resort secondary fallback.
+                let provider = if ssh_backup_idx % 3 != 2 {
                     BackupProvider::Serveo
+                } else {
+                    BackupProvider::LocalhostRun
                 };
                 ssh_backup_idx = ssh_backup_idx.wrapping_add(1);
                 self.spawn_and_monitor_ssh_backup(provider, restarts, &mut cmd_rx)
@@ -271,8 +272,6 @@ impl TunnelSupervisor {
                 "-o",
                 &format!("UserKnownHostsFile={null_dev}"),
                 "-o",
-                "BatchMode=yes",
-                "-o",
                 "ConnectTimeout=8",
                 "-o",
                 "ServerAliveInterval=20",
@@ -283,11 +282,11 @@ impl TunnelSupervisor {
             ]);
 
         match provider {
-            BackupProvider::LocalhostRun => {
-                cmd.args(["nokey@localhost.run", "--", "--output", "json"]);
-            }
             BackupProvider::Serveo => {
                 cmd.arg("serveo.net");
+            }
+            BackupProvider::LocalhostRun => {
+                cmd.args(["-o", "BatchMode=yes", "nokey@localhost.run", "--", "--output", "json"]);
             }
         }
 
@@ -774,14 +773,14 @@ async fn verify_dns_propagated(url: &str) -> bool {
         Err(_) => return false,
     };
 
-    // Wait 5 seconds FIRST so we never poison 1.1.1.1's 60s negative NXDOMAIN cache
+    // Wait 4 seconds FIRST so we never poison 1.1.1.1's 60s negative NXDOMAIN cache
     // before Cloudflare finishes publishing the new quick-tunnel DNS record!
-    sleep(Duration::from_secs(5)).await;
+    sleep(Duration::from_secs(4)).await;
 
     let doh_cf = format!("https://1.1.1.1/dns-query?name={host}&type=A");
     let doh_goog = format!("https://dns.google/resolve?name={host}&type=A");
 
-    for attempt in 0..5 {
+    for attempt in 0..3 {
         let q = if attempt % 2 == 0 { &doh_goog } else { &doh_cf };
         if let Ok(res) = client
             .get(q.as_str())

@@ -105,11 +105,38 @@ fn client_ip_from_headers(headers: &HeaderMap, addr: SocketAddr) -> String {
             return cf.trim().to_string();
         }
     }
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
+            return first.to_string();
+        }
+    }
+    if let Some(real) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+        if !real.trim().is_empty() {
+            return real.trim().to_string();
+        }
+    }
     addr.ip().to_string()
 }
 
 fn is_local_request(headers: &HeaderMap, addr: SocketAddr) -> bool {
-    headers.get("cf-connecting-ip").is_none() && addr.ip().is_loopback()
+    if !addr.ip().is_loopback() {
+        return false;
+    }
+    if headers.get("cf-connecting-ip").is_some()
+        || headers.get("x-forwarded-for").is_some()
+        || headers.get("x-forwarded-host").is_some()
+        || headers.get("x-real-ip").is_some()
+    {
+        return false;
+    }
+    if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        let h = host.to_lowercase();
+        let host_only = h.split(':').next().unwrap_or("");
+        if host_only != "127.0.0.1" && host_only != "localhost" && host_only != "[::1]" {
+            return false;
+        }
+    }
+    true
 }
 
 async fn api_health() -> impl IntoResponse {
@@ -2234,7 +2261,7 @@ async fn handle_client_event(
     false
 }
 
-async fn static_handler(uri: Uri) -> Response {
+async fn static_handler(uri: Uri, headers: HeaderMap) -> Response {
     let raw_path = uri.path().trim_start_matches('/');
     let path = if raw_path.is_empty() { "index.html" } else { raw_path };
 
@@ -2249,12 +2276,12 @@ async fn static_handler(uri: Uri) -> Response {
 
     match asset {
         Some(content) => {
-            let mime = mime_guess::from_path(if WebAssets::get(path).is_some() {
+            let resolved_path = if WebAssets::get(path).is_some() {
                 path
             } else {
                 "index.html"
-            })
-            .first_or_octet_stream();
+            };
+            let mime = mime_guess::from_path(resolved_path).first_or_octet_stream();
 
             let cache = if path.starts_with("assets/") {
                 "public, max-age=31536000, immutable"
@@ -2262,13 +2289,45 @@ async fn static_handler(uri: Uri) -> Response {
                 "no-cache"
             };
 
+            let accepts_gzip = headers
+                .get(header::ACCEPT_ENCODING)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.contains("gzip"))
+                .unwrap_or(false);
+            let compressible = matches!(
+                resolved_path.rsplit('.').next().unwrap_or(""),
+                "js" | "css" | "html" | "svg" | "json"
+            );
+
+            let raw_bytes = content.data.into_owned();
+            if accepts_gzip && compressible && raw_bytes.len() > 1024 {
+                use flate2::write::GzEncoder;
+                use flate2::Compression;
+                use std::io::Write;
+                let mut enc = GzEncoder::new(Vec::with_capacity(raw_bytes.len() / 3), Compression::fast());
+                if enc.write_all(&raw_bytes).is_ok() {
+                    if let Ok(gz) = enc.finish() {
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, mime.as_ref())
+                            .header(header::CONTENT_ENCODING, "gzip")
+                            .header(header::VARY, "Accept-Encoding")
+                            .header(header::CACHE_CONTROL, cache)
+                            .header("X-Content-Type-Options", HeaderValue::from_static("nosniff"))
+                            .header("Referrer-Policy", HeaderValue::from_static("no-referrer"))
+                            .body(axum::body::Body::from(gz))
+                            .unwrap();
+                    }
+                }
+            }
+
             Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, mime.as_ref())
                 .header(header::CACHE_CONTROL, cache)
                 .header("X-Content-Type-Options", HeaderValue::from_static("nosniff"))
                 .header("Referrer-Policy", HeaderValue::from_static("no-referrer"))
-                .body(axum::body::Body::from(content.data.into_owned()))
+                .body(axum::body::Body::from(raw_bytes))
                 .unwrap()
         }
         None => (StatusCode::NOT_FOUND, "Not found").into_response(),

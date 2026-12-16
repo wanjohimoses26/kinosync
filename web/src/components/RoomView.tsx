@@ -1069,8 +1069,21 @@ export const RoomView: React.FC<RoomViewProps> = ({
 
   if (!room) {
     return (
-      <div style={{ height: '100%', display: 'grid', placeItems: 'center', color: 'var(--text-secondary)' }}>
-        Connecting to screening room…
+      <div style={{ height: '100%', display: 'grid', placeItems: 'center', padding: 20 }}>
+        <div className="card" style={{ maxWidth: 400, width: '100%', textAlign: 'center', display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div style={{ fontWeight: 650, fontSize: 16 }}>Joining Screening Room…</div>
+          <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+            Connecting securely to the host&apos;s room. If this takes more than a few seconds, ask the host to click <strong>Refresh Link</strong> or tap Retry below.
+          </div>
+          <div style={{ display: 'flex', justifyContent: 'center', gap: 8, marginTop: 4 }}>
+            <button className="btn btn-sm btn-primary" onClick={() => window.location.reload()}>
+              Retry Now
+            </button>
+            <button className="btn btn-sm" onClick={onExitLobby}>
+              Back to Lobby
+            </button>
+          </div>
+        </div>
       </div>
     );
   }

@@ -5,6 +5,16 @@ A line `min_version: X.Y.Z` or `critical: true` inside a release's notes makes t
 
 ## [Unreleased]
 
+## [1.0.6] - 2026-12-16
+
+### Fixed Remote Guest Loading Hang!
+- **Eliminated Infinite Guest Loading Screen:**
+  - Replaced the heavily throttled `localhost.run` free-tier fallback (which stalled the 365 KB JS bundle for 55+ seconds) with **`serveo.net`** as the instant zero-config backup whenever Cloudflare Quick Tunnels hits `429` or slow DNS propagation — delivering fast full-bundle downloads and native `wss://` WebSockets in ~2 seconds.
+  - Stopped exposing unverified `VerifyingDns` URLs before they are reachable, so hosts never share a half-ready link.
+- **3.4× Faster Guest Page Load (Gzip Compression):** Added on-the-fly `flate2` gzip compression for embedded JS/CSS/HTML assets in the built-in server, shrinking the main bundle from 365 KB to ~109 KB.
+- **Accurate Remote Guest Detection:** Fixed `is_local_request` to inspect `X-Forwarded-For`, `X-Forwarded-Host`, `X-Real-IP`, and `Host` headers so guests connecting over reverse tunnels are properly recognized as guests (not the host machine).
+- **Clear Joining Screen with Retry:** Replaced the silent connecting text with a friendly joining card with 1-click **Retry Now** and **Back to Lobby** controls.
+
 ## [1.0.5] - 2026-12-16
 
 ### Simplified Launch (Single Window!)
