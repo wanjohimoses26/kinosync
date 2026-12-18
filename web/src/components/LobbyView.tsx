@@ -24,17 +24,44 @@ import {
   WatchHistoryEntry,
 } from '../types';
 import { QuickGuideModal } from './OnboardingGuide';
+import { AvatarPicker, UserAvatar } from './Avatars';
+
+interface RecentRoomEntry {
+  key: string;
+  name: string;
+  url: string;
+  slug?: string;
+  lastVisited: number;
+}
+
+function loadRecentRooms(): RecentRoomEntry[] {
+  try {
+    const raw = localStorage.getItem('kinosync_recent_rooms');
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveRecentRooms(list: RecentRoomEntry[]) {
+  try {
+    localStorage.setItem('kinosync_recent_rooms', JSON.stringify(list.slice(0, 12)));
+  } catch {
+    // ignore quota errors
+  }
+}
 
 interface LobbyViewProps {
   status: ServerStatus | null;
   profileName: string;
   profileColor: string;
-  onUpdateProfile: (name: string, color: string) => void;
+  profileAvatarUrl: string;
+  onUpdateProfile: (name: string, color: string, avatarUrl?: string) => void;
   onEnterRoom: (slug: string, password?: string) => void;
   onRefreshStatus: () => void;
 }
-
-const AVATAR_SWATCHES = ['#E5A93C', '#34D399', '#60A5FA', '#F472B6', '#FB923C', '#A78BFA'];
 
 function getTimeContext(): { greeting: string; defaultRoomName: string } {
   const h = new Date().getHours();
@@ -54,6 +81,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
   status,
   profileName,
   profileColor,
+  profileAvatarUrl,
   onUpdateProfile,
   onEnterRoom,
   onRefreshStatus,
@@ -61,6 +89,9 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
   const [roleChoice, setRoleChoice] = useState<'choose' | 'host' | 'join'>('choose');
   const [showGuide, setShowGuide] = useState(() => !localStorage.getItem('kinosync_guide_seen'));
   const [rooms, setRooms] = useState<RoomPublicSummary[]>([]);
+  const [recentRooms, setRecentRooms] = useState<RecentRoomEntry[]>(loadRecentRooms);
+  const [roomNotice, setRoomNotice] = useState<string | null>(null);
+  const [copiedRoomSlug, setCopiedRoomSlug] = useState<string | null>(null);
   const [history, setHistory] = useState<WatchHistoryEntry[]>([]);
   const [showCreate, setShowCreate] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -179,11 +210,56 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
     setHistory((prev) => prev.filter((h) => h.id !== id));
   };
 
+  const rememberExternalRoom = (name: string, url: string, slug?: string) => {
+    const key = url.replace(/\/$/, '').toLowerCase();
+    const next = [
+      { key, name, url, slug, lastVisited: Date.now() },
+      ...recentRooms.filter((r) => r.key !== key),
+    ].slice(0, 12);
+    setRecentRooms(next);
+    saveRecentRooms(next);
+  };
+
+  const handleDeleteRoom = async (slug: string, name: string) => {
+    setRoomNotice(null);
+    try {
+      const res = await fetch(`/api/rooms/${encodeURIComponent(slug)}`, { method: 'DELETE' });
+      const d = await res.json().catch(() => ({}));
+      if (res.ok && d.ok) {
+        setRooms((prev) => prev.filter((r) => r.slug !== slug));
+        const nextRecent = recentRooms.filter((r) => r.slug !== slug);
+        setRecentRooms(nextRecent);
+        saveRecentRooms(nextRecent);
+        setRoomNotice(`Removed room "${name}".`);
+        setTimeout(() => setRoomNotice(null), 3000);
+      } else {
+        setRoomNotice(d.error || 'Could not remove that room.');
+      }
+    } catch {
+      setRoomNotice('Connection issue while removing room.');
+    }
+  };
+
+  const handleForgetRecentRoom = (key: string) => {
+    const next = recentRooms.filter((r) => r.key !== key);
+    setRecentRooms(next);
+    saveRecentRooms(next);
+  };
+
+  const copyRoomLink = (slug: string) => {
+    const base = status?.tunnel_url || status?.lan_url || window.location.origin;
+    const url = `${base.replace(/\/$/, '')}/r/${encodeURIComponent(slug)}`;
+    navigator.clipboard.writeText(url).catch(() => {});
+    setCopiedRoomSlug(slug);
+    setTimeout(() => setCopiedRoomSlug(null), 1800);
+  };
+
   const handleJoinFriend = async (e: React.FormEvent) => {
     e.preventDefault();
     if (manualJoinInput.trim()) {
       const val = manualJoinInput.trim();
       if (val.startsWith('http://') || val.startsWith('https://')) {
+        rememberExternalRoom(val.split('/r/')[1] || 'Friend Room', val);
         setJoinFeedback({ text: 'Opening invite link…', kind: 'ok' });
         window.location.href = val;
         return;
@@ -207,6 +283,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
       });
       const d = await res.json();
       if (res.ok && d.party?.url) {
+        rememberExternalRoom(d.party.room_name || partyLookupName, d.party.url);
         setJoinFeedback({ text: `Found "${d.party.room_name}"! Taking you in…`, kind: 'ok' });
         setTimeout(() => {
           window.location.href = d.party.url;
@@ -431,38 +508,30 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
           </div>
         </section>
 
-        {/* Your Name + Continue Watching Row */}
+        {/* Your Profile & Avatar + Continue Watching Row */}
         <section className="lobby-grid">
           <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <div style={{ fontWeight: 600, fontSize: 14 }}>Your Display Name</div>
-            <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
-              <input
-                className="input"
-                style={{ flex: 1, minWidth: 170 }}
-                value={profileName}
-                onChange={(e) => {
-                  localStorage.setItem('kinosync_name_set', '1');
-                  onUpdateProfile(e.target.value, profileColor);
-                }}
-                placeholder="Type your nickname…"
-              />
-              <div style={{ display: 'flex', gap: 6 }}>
-                {AVATAR_SWATCHES.map((sw) => (
-                  <button
-                    key={sw}
-                    onClick={() => onUpdateProfile(profileName, sw)}
-                    style={{
-                      width: 22,
-                      height: 22,
-                      borderRadius: '50%',
-                      background: sw,
-                      border: profileColor === sw ? '2px solid #fff' : '1px solid rgba(255,255,255,0.2)',
-                    }}
-                    aria-label={`Color ${sw}`}
-                  />
-                ))}
-              </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ fontWeight: 600, fontSize: 14 }}>Your Profile &amp; Avatar</div>
+              <UserAvatar name={profileName} color={profileColor} avatarUrl={profileAvatarUrl} size={26} />
             </div>
+            <input
+              className="input"
+              value={profileName}
+              onChange={(e) => {
+                localStorage.setItem('kinosync_name_set', '1');
+                onUpdateProfile(e.target.value, profileColor, profileAvatarUrl);
+              }}
+              placeholder="Type your nickname…"
+            />
+            <AvatarPicker
+              name={profileName}
+              avatarUrl={profileAvatarUrl}
+              color={profileColor}
+              compact
+              onAvatarChange={(url) => onUpdateProfile(profileName, profileColor, url)}
+              onColorChange={(sw) => onUpdateProfile(profileName, sw, profileAvatarUrl)}
+            />
           </div>
 
           <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -522,35 +591,113 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
           </div>
         </section>
 
-        {/* Existing Rooms */}
+        {/* Existing Rooms (Saved Permanently + Easy Delete) */}
         {rooms.length > 0 && (
           <section style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span style={{ fontWeight: 600, fontSize: 14 }}>Your Rooms ({rooms.length})</span>
-              <button className="btn btn-sm btn-ghost" onClick={() => { void loadLobby(); onRefreshStatus(); }}>
-                <RefreshCw size={13} /> Refresh
-              </button>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span style={{ fontWeight: 600, fontSize: 14 }}>Your Saved Rooms ({rooms.length})</span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                {roomNotice && <span style={{ fontSize: 12, color: 'var(--ok)' }}>{roomNotice}</span>}
+                <button className="btn btn-sm btn-ghost" onClick={() => { void loadLobby(); onRefreshStatus(); }}>
+                  <RefreshCw size={13} /> Refresh
+                </button>
+              </div>
             </div>
             <div className="room-list">
               {rooms.map((r) => (
                 <div key={r.id} className="room-card">
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <div style={{ fontWeight: 600, fontSize: 14 }}>{r.name}</div>
-                    {r.has_password && <Lock size={12} color="var(--text-secondary)" />}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <div style={{ fontWeight: 600, fontSize: 14, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {r.name}
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                      {r.slug === 'screening' && (
+                        <span className="pill" style={{ fontSize: 10, padding: '1px 6px' }}>Main</span>
+                      )}
+                      {r.has_password && <Lock size={12} color="var(--text-secondary)" />}
+                    </div>
                   </div>
                   <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                    {r.now_playing ? `Playing: ${r.now_playing}` : 'Ready to start'}
+                    {r.now_playing ? `Playing: ${r.now_playing}` : 'Saved & ready anytime'}
                   </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 2 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 2, gap: 6 }}>
                     <span style={{ fontSize: 12, color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: 5 }}>
-                      <Users size={12} /> {r.viewer_count} in room
+                      <Users size={12} /> {r.viewer_count} online
                     </span>
-                    <button className="btn btn-sm btn-primary" onClick={() => onEnterRoom(r.slug)}>
-                      Enter
-                    </button>
+                    <div style={{ display: 'flex', gap: 5 }}>
+                      <button
+                        className="btn btn-sm btn-ghost"
+                        onClick={() => copyRoomLink(r.slug)}
+                        title="Copy invite link for this room"
+                      >
+                        {copiedRoomSlug === r.slug ? <Check size={12} color="var(--ok)" /> : <Copy size={12} />}
+                      </button>
+                      {status?.is_host_machine && r.slug !== 'screening' && (
+                        <button
+                          className="btn btn-sm btn-ghost"
+                          onClick={() => void handleDeleteRoom(r.slug, r.name)}
+                          title="Delete & forget this room"
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      )}
+                      <button className="btn btn-sm btn-primary" onClick={() => onEnterRoom(r.slug)}>
+                        Enter
+                      </button>
+                    </div>
                   </div>
                 </div>
               ))}
+            </div>
+          </section>
+        )}
+
+        {/* Recently Joined Friend Rooms (Never Lost + 1-Click Forget) */}
+        {recentRooms.filter((rr) => !rooms.some((r) => r.slug === rr.slug)).length > 0 && (
+          <section style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div style={{ fontWeight: 600, fontSize: 14 }}>Recently Joined Rooms</div>
+            <div className="room-list">
+              {recentRooms
+                .filter((rr) => !rooms.some((r) => r.slug === rr.slug))
+                .map((rr) => (
+                  <div key={rr.key} className="room-card">
+                    <div style={{ fontWeight: 600, fontSize: 14, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {rr.name}
+                    </div>
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        color: 'var(--text-muted)',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {rr.url}
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6, marginTop: 4 }}>
+                      <button
+                        className="btn btn-sm btn-ghost"
+                        onClick={() => handleForgetRecentRoom(rr.key)}
+                        title="Forget this room"
+                      >
+                        <Trash2 size={12} /> Forget
+                      </button>
+                      <button
+                        className="btn btn-sm btn-primary"
+                        onClick={() => {
+                          if (rr.slug && rr.url.startsWith(window.location.origin)) {
+                            onEnterRoom(rr.slug);
+                          } else {
+                            window.location.href = rr.url;
+                          }
+                        }}
+                      >
+                        Rejoin
+                      </button>
+                    </div>
+                  </div>
+                ))}
             </div>
           </section>
         )}

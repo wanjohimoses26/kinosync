@@ -57,11 +57,10 @@ export const AppLauncherModal: React.FC<{
         {KOSMI_APPS.map((app) => {
           const Icon = app.icon;
           const active = activeApp === app.id;
-          const disabled = app.id === 'virtual_browser' && !vbrowserAvailable;
+          void vbrowserAvailable;
           return (
             <button
               key={app.id}
-              disabled={disabled}
               onClick={() => {
                 onSelect(app.id);
                 onClose();
@@ -75,7 +74,6 @@ export const AppLauncherModal: React.FC<{
                 display: 'flex',
                 flexDirection: 'column',
                 gap: 6,
-                opacity: disabled ? 0.45 : 1,
               }}
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600, fontSize: 13 }}>
@@ -83,7 +81,7 @@ export const AppLauncherModal: React.FC<{
                 {app.name}
               </div>
               <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', lineHeight: 1.35 }}>
-                {disabled ? 'Requires Chromium/Chrome/Edge installed on host computer' : app.desc}
+                {app.desc}
               </div>
             </button>
           );

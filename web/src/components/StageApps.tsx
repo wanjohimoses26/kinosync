@@ -143,9 +143,9 @@ export const VirtualBrowserStage: React.FC<{
           ) : (
             <div className="dropzone">
               <Globe size={32} color="var(--accent)" />
-              <div style={{ fontWeight: 600, fontSize: 16 }}>Shared Virtual Browser (Zero Idle RAM)</div>
+              <div style={{ fontWeight: 600, fontSize: 16 }}>Browse Websites Together</div>
               <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-                Launch an isolated Chromium browser on the host PC to co-browse Netflix, Crunchyroll, Prime Video, or any site together. Closes automatically when you switch apps.
+                Open Netflix, Crunchyroll, Prime Video, or any website in one shared window. Everything is built in and closes automatically when you switch activities.
               </div>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
                 {['https://www.youtube.com', 'https://www.netflix.com', 'https://www.twitch.tv', 'https://duckduckgo.com'].map(

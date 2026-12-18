@@ -326,6 +326,26 @@ impl VaultDb {
         Ok(())
     }
 
+    pub fn delete_room_by_slug(&self, slug: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let room_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM rooms WHERE slug = ?1",
+                params![slug],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(ref rid) = room_id {
+            let _ = conn.execute("DELETE FROM chat_messages WHERE room_id = ?1", params![rid]);
+            let _ = conn.execute("DELETE FROM room_queue WHERE room_id = ?1", params![rid]);
+            let _ = conn.execute("DELETE FROM room_bans WHERE room_id = ?1", params![rid]);
+        }
+        let affected = conn
+            .execute("DELETE FROM rooms WHERE slug = ?1", params![slug])
+            .map_err(|e| e.to_string())?;
+        Ok(affected > 0)
+    }
+
     pub fn upsert_watch_checkpoint(
         &self,
         file_hash: Option<&str>,

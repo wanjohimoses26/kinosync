@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { Participant } from '../types';
 import { PeerMediaState } from '../lib/webrtcMesh';
+import { SignalBars, UserAvatar } from './Avatars';
 
 interface SeatsBarProps {
   seatCount: number;
@@ -113,26 +114,16 @@ export const SeatsBar: React.FC<SeatsBarProps> = ({
               {hasVideo ? (
                 <SeatVideo stream={stream} muted={isSelf} mirrored={isSelf && mirrorCam} lowLight={lowLightBoost} />
               ) : (
-                <div
-                  style={{
-                    width: 34,
-                    height: 34,
-                    borderRadius: '50%',
-                    background: p.avatar_color,
-                    color: '#0b0c0e',
-                    fontWeight: 700,
-                    display: 'grid',
-                    placeItems: 'center',
-                  }}
-                >
-                  {p.display_name.slice(0, 2).toUpperCase()}
-                </div>
+                <UserAvatar name={p.display_name} color={p.avatar_color} avatarUrl={p.avatar_data_url} size={36} />
               )}
               <div className="seat-label">
                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                   {p.display_name}
                 </span>
-                {p.mic_muted ? <MicOff size={11} color="var(--danger)" /> : <Mic size={11} color="var(--ok)" />}
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <SignalBars rttMs={p.rtt_ms} online compact />
+                  {p.mic_muted ? <MicOff size={11} color="var(--danger)" /> : <Mic size={11} color="var(--ok)" />}
+                </span>
               </div>
             </div>
           );
@@ -239,21 +230,7 @@ export const SeatsBar: React.FC<SeatsBarProps> = ({
             {hasVideo ? (
               <SeatVideo stream={stream} muted={isSelf} mirrored={isSelf && mirrorCam} lowLight={lowLightBoost} />
             ) : (
-              <div
-                style={{
-                  width: 34,
-                  height: 34,
-                  borderRadius: '50%',
-                  background: occupant.avatar_color,
-                  color: '#0b0c0e',
-                  fontWeight: 700,
-                  fontSize: 13,
-                  display: 'grid',
-                  placeItems: 'center',
-                }}
-              >
-                {occupant.display_name.slice(0, 2).toUpperCase()}
-              </div>
+              <UserAvatar name={occupant.display_name} color={occupant.avatar_color} avatarUrl={occupant.avatar_data_url} size={38} />
             )}
 
             {!isSelf && (
@@ -308,6 +285,7 @@ export const SeatsBar: React.FC<SeatsBarProps> = ({
                 {occupant.display_name}
               </span>
               <span style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                <SignalBars rttMs={occupant.rtt_ms} online compact />
                 {occupant.local_file && (
                   <span
                     style={{ width: 6, height: 6, borderRadius: '50%', background: 'var(--ok)' }}

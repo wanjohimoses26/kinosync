@@ -1,9 +1,29 @@
 # Changelog
 
-All notable changes to KinoSync are documented here. Notes for the next release go under `## [Unreleased]`; `./release.sh` moves them under the new version.
+All notable changes to KinoSync are documented here. Notes for the next release go under `## [Unreleased]
+
+## [1.1.0] - 2026-12-18
+
+### Real Soundboard Audio, Custom Avatars, Live Wi-Fi Signal Bars, Reliable Rooms & Universal Built-In Browser
+- **Real Working Soundboard & Ambience Audio:** Rebuilt the audio engine to unlock automatically on first interaction and await `AudioContext.resume()` before synthesizing sound — added 8 punchy, audible sound effects (*Applause*, *Ba-Dum-Tss*, *Cinema Horn*, *Airhorn*, *Popcorn Pop*, *Dramatic Gasp*, *Curtain Chime*, *Door Knock*) with instant tactile click feedback and louder ambient soundscapes (*Window Rain*, *Warm Fireplace*, *35mm Projector*, *Coffee Shop*) plus 1-click **Mute All**.
+- **Custom Profile Pictures + 10 Built-In Illustrated Avatars:** Upload any photo from your device (auto-cropped & compressed for instant sync) or pick from 10 crisp built-in avatars (*Cinema Cat*, *Astro*, *Retro Bot*, *Kitsune*, *Vinyl DJ*, *Cozy Panda*, *Night Owl*, *Popcorn*, *Cozy Ghost*, *Midnight Wolf*) + ring accent colors — displayed everywhere across Lobby, Top Bar, Seats, Chat, People list, and Video Hangout Grid.
+- **Live Watchmate Online/Disconnected Status & 4-Bar Wi-Fi Signal Strength:** Every watchmate now displays live online/offline status plus a real-time 4-bar rising signal strength meter updated every 5 seconds (`<75ms` 4 green bars, `75–165ms` 3 green, `165–320ms` 2 amber, `>320ms` 1 red, offline slashed). Recently disconnected watchmates stay visible with a clear `"Disconnected Xs ago"` indicator and trigger a `"Back online!"` notification when they reconnect.
+- **Unmistakable Disconnection & Reconnecting Banner:** Whenever a connection drops, a clear top banner explains what is happening with live retry attempt count and a 1-click **Reconnect Now** button (and shows when direct backup sync is active).
+- **Reliable Saved Rooms + Delete / Forget:** Every created or visited room is now saved persistently so rooms never vanish across restarts. Hosts can delete any custom room cleanly (`DELETE /api/rooms/{slug}`), and guests can revisit or **Forget** recently joined rooms from the Lobby.
+- **100% Plug-and-Play (Zero Chrome/Chromium Dependency or Jargon):** **Browse Websites Together** is always enabled and automatically downloads a compact portable browser runtime on first use if no system browser is found — with zero technical jargon anywhere in the UI.`; `./release.sh` moves them under the new version.
 A line `min_version: X.Y.Z` or `critical: true` inside a release's notes makes the app show a stronger update prompt (those lines are hidden from users).
 
 ## [Unreleased]
+
+## [1.1.0] - 2026-12-18
+
+### Real Soundboard Audio, Custom Avatars, Live Wi-Fi Signal Bars, Reliable Rooms & Universal Built-In Browser
+- **Real Working Soundboard & Ambience Audio:** Rebuilt the audio engine to unlock automatically on first interaction and await `AudioContext.resume()` before synthesizing sound — added 8 punchy, audible sound effects (*Applause*, *Ba-Dum-Tss*, *Cinema Horn*, *Airhorn*, *Popcorn Pop*, *Dramatic Gasp*, *Curtain Chime*, *Door Knock*) with instant tactile click feedback and louder ambient soundscapes (*Window Rain*, *Warm Fireplace*, *35mm Projector*, *Coffee Shop*) plus 1-click **Mute All**.
+- **Custom Profile Pictures + 10 Built-In Illustrated Avatars:** Upload any photo from your device (auto-cropped & compressed for instant sync) or pick from 10 crisp built-in avatars (*Cinema Cat*, *Astro*, *Retro Bot*, *Kitsune*, *Vinyl DJ*, *Cozy Panda*, *Night Owl*, *Popcorn*, *Cozy Ghost*, *Midnight Wolf*) + ring accent colors — displayed everywhere across Lobby, Top Bar, Seats, Chat, People list, and Video Hangout Grid.
+- **Live Watchmate Online/Disconnected Status & 4-Bar Wi-Fi Signal Strength:** Every watchmate now displays live online/offline status plus a real-time 4-bar rising signal strength meter updated every 5 seconds (`<75ms` 4 green bars, `75–165ms` 3 green, `165–320ms` 2 amber, `>320ms` 1 red, offline slashed). Recently disconnected watchmates stay visible with a clear `"Disconnected Xs ago"` indicator and trigger a `"Back online!"` notification when they reconnect.
+- **Unmistakable Disconnection & Reconnecting Banner:** Whenever a connection drops, a clear top banner explains what is happening with live retry attempt count and a 1-click **Reconnect Now** button (and shows when direct backup sync is active).
+- **Reliable Saved Rooms + Delete / Forget:** Every created or visited room is now saved persistently so rooms never vanish across restarts. Hosts can delete any custom room cleanly (`DELETE /api/rooms/{slug}`), and guests can revisit or **Forget** recently joined rooms from the Lobby.
+- **100% Plug-and-Play (Zero Chrome/Chromium Dependency or Jargon):** **Browse Websites Together** is always enabled and automatically downloads a compact portable browser runtime on first use if no system browser is found — with zero technical jargon anywhere in the UI.
 
 ## [1.0.8] - 2026-12-16
 

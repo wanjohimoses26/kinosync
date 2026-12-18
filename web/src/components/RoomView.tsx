@@ -55,6 +55,7 @@ import { AppLauncherModal, InviteModal, RoomSettingsModal, SubtitleModal } from 
 import { MovieTransferModal } from './MovieTransferModal';
 import { QuickGuideModal } from './OnboardingGuide';
 import { MiniYouTubeBrowser, parseWebMediaSource, WebEmbedStage } from './YouTubeSyncPlayer';
+import { AvatarPicker, SignalBars, UserAvatar } from './Avatars';
 import {
   CoworkingStage,
   FileDropPresenter,
@@ -69,8 +70,9 @@ interface RoomViewProps {
   userId: string;
   displayName: string;
   avatarColor: string;
+  avatarUrl: string;
   status: ServerStatus | null;
-  onUpdateProfile: (name: string, color: string) => void;
+  onUpdateProfile: (name: string, color: string, avatarUrl?: string) => void;
   onExitLobby: () => void;
 }
 
@@ -94,6 +96,7 @@ export const RoomView: React.FC<RoomViewProps> = ({
   userId,
   displayName,
   avatarColor,
+  avatarUrl,
   status,
   onUpdateProfile,
   onExitLobby,
@@ -101,6 +104,8 @@ export const RoomView: React.FC<RoomViewProps> = ({
   const [room, setRoom] = useState<RoomSnapshot | null>(null);
   const [isLocalHost, setIsLocalHost] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
+  const [reconnectAttempt, setReconnectAttempt] = useState(0);
+  const [reconnectNowTick, setReconnectNowTick] = useState(0);
   const [p2pFailoverActive, setP2pFailoverActive] = useState(false);
   const [tunnelUrl, setTunnelUrl] = useState<string | null>(status?.tunnel_url || null);
   const [passwordGate, setPasswordGate] = useState<string | null>(null);
@@ -182,6 +187,7 @@ export const RoomView: React.FC<RoomViewProps> = ({
   );
   const [nickDraft, setNickDraft] = useState(displayName);
   const [colorDraft, setColorDraft] = useState(avatarColor);
+  const [avatarDraft, setAvatarDraft] = useState(avatarUrl);
   const [statusDraft, setStatusDraft] = useState('');
   const [streamQuality, setStreamQuality] = useState<'native' | 'high' | 'smooth'>('native');
   const [bufferedAheadSec, setBufferedAheadSec] = useState(0);
@@ -206,11 +212,27 @@ export const RoomView: React.FC<RoomViewProps> = ({
   const roomRef = useRef<RoomSnapshot | null>(null);
   const displayNameRef = useRef(displayName);
   const avatarColorRef = useRef(avatarColor);
+  const avatarUrlRef = useRef(avatarUrl);
+  const wasConnectedRef = useRef(false);
   roomRef.current = room;
   displayNameRef.current = displayName;
   avatarColorRef.current = avatarColor;
+  avatarUrlRef.current = avatarUrl;
   baseVolumeRef.current = volume;
   autoDuckRef.current = autoDucking;
+
+  // Unlock Web Audio engine on the very first user tap/click/keypress so sound effects & ambience NEVER stay silent!
+  useEffect(() => {
+    const unlockAudio = () => {
+      soundRef.current.unlock();
+    };
+    window.addEventListener('pointerdown', unlockAudio, { passive: true });
+    window.addEventListener('keydown', unlockAudio, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlockAudio);
+      window.removeEventListener('keydown', unlockAudio);
+    };
+  }, []);
 
   const pushToast = useCallback((text: string, level: ToastItem['level'] = 'info') => {
     const id = Date.now() + Math.random();
@@ -344,9 +366,15 @@ export const RoomView: React.FC<RoomViewProps> = ({
       wsRef.current = ws;
 
       ws.onopen = () => {
+        const hadConnectedBefore = wasConnectedRef.current;
+        wasConnectedRef.current = true;
         setWsConnected(true);
+        setReconnectAttempt(0);
         setP2pFailoverActive(false);
         setPasswordGate(null);
+        if (hadConnectedBefore) {
+          pushToast('Back online! Reconnected to the room.', 'ok');
+        }
         ws.send(JSON.stringify({ type: 'ping', client_ts: Date.now(), last_rtt_ms: lastRttRef.current }));
 
         pingTimer = window.setInterval(() => {
@@ -376,9 +404,34 @@ export const RoomView: React.FC<RoomViewProps> = ({
           const sent = Number(msg.client_ts || 0);
           const srv = Number(msg.server_ts || 0);
           const now = Date.now();
-          const rtt = Math.max(0, now - sent);
+          const rtt = Math.max(1, now - sent);
           lastRttRef.current = rtt;
           serverOffsetMsRef.current = srv + rtt / 2 - now;
+          setRoom((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  participants: prev.participants.map((p) =>
+                    p.user_id === userId ? { ...p, rtt_ms: rtt } : p
+                  ),
+                }
+              : prev
+          );
+          return;
+        }
+
+        if (t === 'peer_rtt' && typeof msg.user_id === 'string') {
+          const rtt = Number(msg.rtt_ms || 0);
+          setRoom((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  participants: prev.participants.map((p) =>
+                    p.user_id === msg.user_id ? { ...p, rtt_ms: rtt } : p
+                  ),
+                }
+              : prev
+          );
           return;
         }
 
@@ -391,6 +444,24 @@ export const RoomView: React.FC<RoomViewProps> = ({
           setQueue((msg.queue as QueueItemRecord[]) || []);
           setDrops((msg.drops as RoomDropFile[]) || []);
           if (typeof msg.tunnel_url === 'string') setTunnelUrl(msg.tunnel_url);
+          // Share our chosen avatar immediately so watchmates see it in seats, chat & people list
+          if (avatarUrlRef.current && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'media_presence', avatar_data_url: avatarUrlRef.current }));
+          }
+          // Remember this room in localStorage so it never gets lost
+          try {
+            const raw = localStorage.getItem('kinosync_recent_rooms');
+            const prev = raw ? (JSON.parse(raw) as Array<Record<string, unknown>>) : [];
+            const url = window.location.href.split('?')[0];
+            const key = url.replace(/\/$/, '').toLowerCase();
+            const updated = [
+              { key, name: snap.name, url, slug: snap.slug, lastVisited: Date.now() },
+              ...prev.filter((r) => r.key !== key),
+            ].slice(0, 12);
+            localStorage.setItem('kinosync_recent_rooms', JSON.stringify(updated));
+          } catch {
+            // ignore storage errors
+          }
           applyRemotePlayback(
             snap.media.playing,
             snap.media.position_sec,
@@ -494,8 +565,11 @@ export const RoomView: React.FC<RoomViewProps> = ({
         }
 
         if (t === 'soundboard_play') {
-          soundRef.current.playEffect(String(msg.sound_id || 'chime'));
-          pushToast(`${String(msg.from)} played ${String(msg.sound_id).replace('_', ' ')}`);
+          const soundId = String(msg.sound_id || 'chime');
+          if (msg.sender_id !== userId) {
+            soundRef.current.playEffect(soundId);
+          }
+          pushToast(`${String(msg.from || 'Someone')} played ${soundId.replace('_', ' ')}`);
           return;
         }
 
@@ -626,7 +700,8 @@ export const RoomView: React.FC<RoomViewProps> = ({
         if (meshRef.current?.hasOpenP2PChannel()) {
           setP2pFailoverActive(true);
         }
-        reconnectTimer = window.setTimeout(connect, 2500);
+        setReconnectAttempt((n) => n + 1);
+        reconnectTimer = window.setTimeout(connect, 2200);
       };
     };
 
@@ -638,7 +713,7 @@ export const RoomView: React.FC<RoomViewProps> = ({
       if (checkpointTimer) clearInterval(checkpointTimer);
       wsRef.current?.close();
     };
-  }, [slug, userId, submittedPassword, applyRemotePlayback, pushToast, pushReaction]);
+  }, [slug, userId, submittedPassword, reconnectNowTick, applyRemotePlayback, pushToast, pushReaction]);
 
   // Load ~/KinoSync Movies library on Host computer for 1-click auto-match & fallback!
   const refreshMoviesFolder = useCallback(() => {
@@ -1126,24 +1201,24 @@ export const RoomView: React.FC<RoomViewProps> = ({
             </span>
             {wsConnected ? (
               <span
-                style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11.5, color: 'var(--text-secondary)' }}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--text-secondary)' }}
                 className="mono"
-                title="Synced with room"
+                title="Online and synced with room"
               >
-                <span className="status-dot live" />
-                {Math.abs(driftMs) > 0 ? `${Math.abs(driftMs)}ms` : 'Live'}
+                <SignalBars rttMs={self?.rtt_ms || lastRttRef.current} online compact />
+                {Math.abs(driftMs) > 0 ? `${Math.abs(driftMs)}ms` : 'Online'}
               </span>
             ) : p2pFailoverActive ? (
               <span
                 style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11.5, color: '#93c5fd' }}
                 className="mono"
-                title="Direct WebRTC P2P is keeping playback synced while tunnel reconnects"
+                title="Direct backup connection is keeping playback synced while reconnecting"
               >
-                <span className="status-dot p2p" /> P2P
+                <span className="status-dot p2p" /> Backup Link
               </span>
             ) : (
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11.5, color: '#ff8085' }}>
-                <span className="status-dot off" /> Reconnecting
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: '#ff8085' }}>
+                <SignalBars online={false} compact /> Reconnecting…
               </span>
             )}
           </div>
@@ -1185,19 +1260,13 @@ export const RoomView: React.FC<RoomViewProps> = ({
             onClick={() => {
               setNickDraft(displayName);
               setColorDraft(avatarColor);
+              setAvatarDraft(avatarUrl);
               setShowProfileModal(true);
             }}
-            title="Edit your nickname, color & status"
+            title="Edit your nickname, profile picture & status"
+            style={{ gap: 7 }}
           >
-            <span
-              style={{
-                width: 8,
-                height: 8,
-                borderRadius: '50%',
-                background: avatarColor,
-                display: 'inline-block',
-              }}
-            />
+            <UserAvatar name={displayName} color={avatarColor} avatarUrl={avatarUrl} size={20} />
             {displayName}
           </button>
           {isMod && (
@@ -1264,6 +1333,40 @@ export const RoomView: React.FC<RoomViewProps> = ({
             </button>
           </div>
         </>
+      )}
+
+      {/* Unmistakable Disconnection / Reconnecting Status Banner */}
+      {!wsConnected && (
+        <div
+          style={{
+            padding: '8px 16px',
+            background: p2pFailoverActive ? 'rgba(59, 130, 246, 0.16)' : 'rgba(248, 113, 113, 0.15)',
+            borderBottom: p2pFailoverActive
+              ? '1px solid rgba(96, 165, 250, 0.35)'
+              : '1px solid rgba(248, 113, 113, 0.35)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            flexWrap: 'wrap',
+            fontSize: 12.5,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <SignalBars online={false} compact />
+            <span>
+              {p2pFailoverActive
+                ? 'Server link paused — direct watchmate backup is keeping playback synced while reconnecting…'
+                : `Connection lost — trying to reconnect automatically${reconnectAttempt > 0 ? ` (attempt #${reconnectAttempt})` : ''}…`}
+            </span>
+          </div>
+          <button
+            className="btn btn-sm btn-primary"
+            onClick={() => setReconnectNowTick((n) => n + 1)}
+          >
+            Reconnect Now
+          </button>
+        </div>
       )}
 
       {/* Main Workspace */}
@@ -1469,22 +1572,11 @@ export const RoomView: React.FC<RoomViewProps> = ({
                         gap: 10,
                       }}
                     >
-                      <div
-                        style={{
-                          width: 64,
-                          height: 64,
-                          borderRadius: '50%',
-                          background: p.avatar_color,
-                          color: '#09090b',
-                          fontWeight: 700,
-                          fontSize: 22,
-                          display: 'grid',
-                          placeItems: 'center',
-                        }}
-                      >
-                        {p.display_name.slice(0, 2).toUpperCase()}
+                      <UserAvatar name={p.display_name} color={p.avatar_color} avatarUrl={p.avatar_data_url} size={64} />
+                      <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 }}>
+                        {p.display_name}
+                        <SignalBars rttMs={p.rtt_ms} online compact />
                       </div>
-                      <div style={{ fontWeight: 600 }}>{p.display_name}</div>
                       <span className="pill">{p.seat_index !== null ? `Seat ${p.seat_index + 1}` : 'Spectating'}</span>
                     </div>
                   ))}
@@ -1826,7 +1918,7 @@ export const RoomView: React.FC<RoomViewProps> = ({
                       <span>{localAudioWarning}</span>
                       {hostToken && (
                         <button className="btn btn-sm btn-primary" onClick={() => setUseHostRemux(true)}>
-                          Fix Audio via FFmpeg
+                          Fix Audio Automatically
                         </button>
                       )}
                     </div>
@@ -2249,13 +2341,19 @@ export const RoomView: React.FC<RoomViewProps> = ({
             }
             onSeekTo={seekTo}
             onSendReaction={(emoji) => sendEvent({ type: 'reaction', emoji })}
-            onPlaySound={(sound_id) => sendEvent({ type: 'soundboard_play', sound_id })}
+            onPlaySound={(sound_id) => {
+              soundRef.current.unlock();
+              soundRef.current.playEffect(sound_id);
+              sendEvent({ type: 'soundboard_play', sound_id });
+            }}
             onSoundboardVol={(v) => {
               setSoundboardVol(v);
+              soundRef.current.unlock();
               soundRef.current.setSoundboardVolume(v);
             }}
             onAmbienceChange={(kind, level) => {
               setAmbience((prev) => ({ ...prev, [kind]: level }));
+              soundRef.current.unlock();
               soundRef.current.setAmbienceLevel(kind, level);
             }}
             onModAction={(action, target_user_id) => sendEvent({ type: 'mod_action', action, target_user_id })}
@@ -2372,27 +2470,35 @@ export const RoomView: React.FC<RoomViewProps> = ({
         <div className="modal-backdrop" onClick={() => setShowProfileModal(false)}>
           <form
             className="modal-panel"
-            style={{ maxWidth: 420 }}
+            style={{ maxWidth: 460 }}
             onClick={(e) => e.stopPropagation()}
             onSubmit={(e) => {
               e.preventDefault();
               const clean = nickDraft.trim() || displayName;
               localStorage.setItem('kinosync_name_set', '1');
-              onUpdateProfile(clean, colorDraft);
+              onUpdateProfile(clean, colorDraft, avatarDraft);
               sendEvent({
                 type: 'media_presence',
                 display_name: clean,
                 avatar_color: colorDraft,
+                avatar_data_url: avatarDraft,
                 status_text: statusDraft.trim(),
               });
               setShowProfileModal(false);
-              pushToast(`Nickname updated to ${clean}`, 'ok');
+              pushToast(`Profile updated for ${clean}`, 'ok');
             }}
           >
-            <div style={{ fontWeight: 700, fontSize: 16 }}>Your Screening Room Nickname</div>
+            <div style={{ fontWeight: 700, fontSize: 16 }}>Your Profile &amp; Avatar</div>
             <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-              Pick the name and accent color your friends see in chat, seats, and laser pointer.
+              Upload a custom profile picture or pick a built-in avatar your watchmates will see everywhere.
             </div>
+            <AvatarPicker
+              name={nickDraft || displayName}
+              avatarUrl={avatarDraft}
+              color={colorDraft}
+              onAvatarChange={setAvatarDraft}
+              onColorChange={setColorDraft}
+            />
             <label style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12, color: 'var(--text-secondary)' }}>
               Nickname
               <input
@@ -2400,7 +2506,6 @@ export const RoomView: React.FC<RoomViewProps> = ({
                 value={nickDraft}
                 onChange={(e) => setNickDraft(e.target.value)}
                 maxLength={32}
-                autoFocus
                 placeholder="e.g. Alex"
               />
             </label>
@@ -2414,29 +2519,12 @@ export const RoomView: React.FC<RoomViewProps> = ({
                 placeholder="e.g. Grabbing popcorn"
               />
             </label>
-            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-              <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>Color:</span>
-              {['#E5A93C', '#34D399', '#60A5FA', '#F472B6', '#FB923C', '#A78BFA'].map((sw) => (
-                <button
-                  type="button"
-                  key={sw}
-                  onClick={() => setColorDraft(sw)}
-                  style={{
-                    width: 24,
-                    height: 24,
-                    borderRadius: '50%',
-                    background: sw,
-                    border: colorDraft === sw ? '2px solid #fff' : '1px solid rgba(255,255,255,0.2)',
-                  }}
-                />
-              ))}
-            </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
               <button type="button" className="btn" onClick={() => setShowProfileModal(false)}>
                 Keep Current
               </button>
               <button type="submit" className="btn btn-primary">
-                Save Nickname
+                Save Profile
               </button>
             </div>
           </form>

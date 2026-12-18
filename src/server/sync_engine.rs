@@ -61,6 +61,15 @@ pub struct KnockRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DisconnectedPeer {
+    pub user_id: String,
+    pub display_name: String,
+    pub avatar_color: String,
+    pub avatar_data_url: Option<String>,
+    pub disconnected_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileMatchSummary {
     pub status: String, // "idle" | "waiting" | "exact_match" | "compatible_duration" | "duration_mismatch"
     pub message: String,
@@ -216,6 +225,7 @@ pub struct RoomSnapshot {
     pub watchlist_md: String,
     pub media: MediaSyncState,
     pub participants: Vec<Participant>,
+    pub disconnected_peers: Vec<DisconnectedPeer>,
     pub pending_knocks: Vec<KnockRequest>,
     pub file_match: FileMatchSummary,
     pub pomodoro: PomodoroState,
@@ -252,6 +262,7 @@ pub struct LiveRoom {
     pub watchlist_md: String,
     pub media: MediaSyncState,
     pub participants: HashMap<String, Participant>,
+    pub disconnected_peers: HashMap<String, DisconnectedPeer>,
     pub pending_knocks: HashMap<String, KnockRequest>,
     pub approved_users: HashSet<String>,
     pub pomodoro: PomodoroState,
@@ -285,6 +296,7 @@ impl LiveRoom {
             watchlist_md: rec.watchlist_md.clone(),
             media: MediaSyncState::default(),
             participants: HashMap::new(),
+            disconnected_peers: HashMap::new(),
             pending_knocks: HashMap::new(),
             approved_users: HashSet::new(),
             pomodoro: PomodoroState {
@@ -483,6 +495,14 @@ impl LiveRoom {
         });
 
         let pending_knocks: Vec<KnockRequest> = self.pending_knocks.values().cloned().collect();
+        let cutoff_ms = now_ms - 5 * 60 * 1000;
+        let mut disconnected_peers: Vec<DisconnectedPeer> = self
+            .disconnected_peers
+            .values()
+            .filter(|d| d.disconnected_at_ms >= cutoff_ms && !self.participants.contains_key(&d.user_id))
+            .cloned()
+            .collect();
+        disconnected_peers.sort_by(|a, b| b.disconnected_at_ms.cmp(&a.disconnected_at_ms));
 
         RoomSnapshot {
             id: self.id.clone(),
@@ -502,6 +522,7 @@ impl LiveRoom {
             watchlist_md: self.watchlist_md.clone(),
             media,
             participants,
+            disconnected_peers,
             pending_knocks,
             file_match: self.compute_file_match(),
             pomodoro: self.pomodoro.clone(),
@@ -632,16 +653,45 @@ impl RoomHub {
             password_hash: None,
             seat_count: 4,
             control_mode: "shared".to_string(),
-            persistent: false,
+            persistent: true,
             knock_required: false,
             custom_backdrop: None,
             watchlist_md: String::new(),
             created_at: now,
             updated_at: now,
         };
+        let _ = self.db.upsert_room(&rec);
         let room = Arc::new(RwLock::new(LiveRoom::from_record(&rec)));
         self.rooms.write().await.insert(clean, Arc::clone(&room));
         room
+    }
+
+    pub async fn delete_room(&self, slug: &str) -> Result<(), String> {
+        let clean = sanitize_slug(slug);
+        if clean == "screening" {
+            return Err("Your main Cinema Room cannot be deleted.".to_string());
+        }
+        let removed = self.rooms.write().await.remove(&clean);
+        if let Some(room_arc) = removed {
+            let mut r = room_arc.write().await;
+            if let Some(vb) = r.vbrowser.take() {
+                tokio::spawn(async move {
+                    vb.stop().await;
+                });
+            }
+            r.broadcast_json(&json!({
+                "type": "toast",
+                "level": "warn",
+                "message": "This room was removed by the host."
+            }));
+        }
+        self.media_registry.cleanup_room_drops(&clean);
+        let _ = self.db.delete_room_by_slug(&clean);
+        let mut def = self.default_slug.write().await;
+        if *def == clean {
+            *def = "screening".to_string();
+        }
+        Ok(())
     }
 
     pub async fn create_room(
@@ -865,6 +915,20 @@ impl RoomHub {
             let was_host = departed.role == RoomRole::Host;
             let now_ms = Utc::now().timestamp_millis();
 
+            // Record recently disconnected peer for 5 minutes so watchmates see offline status
+            let cutoff_ms = now_ms - 5 * 60 * 1000;
+            r.disconnected_peers.retain(|_, d| d.disconnected_at_ms >= cutoff_ms);
+            r.disconnected_peers.insert(
+                user_id.to_string(),
+                DisconnectedPeer {
+                    user_id: user_id.to_string(),
+                    display_name: departed.display_name.clone(),
+                    avatar_color: departed.avatar_color.clone(),
+                    avatar_data_url: departed.avatar_data_url.clone(),
+                    disconnected_at_ms: now_ms,
+                },
+            );
+
             // Promote next host if host left and others remain
             if was_host && !r.participants.is_empty() {
                 if let Some(next_id) = r
@@ -880,8 +944,10 @@ impl RoomHub {
                 }
             }
 
+            let mut paused_on_drop = false;
             // Partner disconnect protection: auto-pause + rewind 2s + save checkpoint!
             if pause_on_drop && r.media.playing && !r.participants.is_empty() {
+                paused_on_drop = true;
                 let exact_pos = r.media.computed_position(now_ms);
                 let rewound = (exact_pos - rewind_sec).max(0.0);
                 r.media.playing = false;
@@ -921,6 +987,14 @@ impl RoomHub {
                         departed.display_name,
                         format_timecode(rewound)
                     )
+                }));
+            }
+
+            if !paused_on_drop && !r.participants.is_empty() {
+                r.broadcast_json(&json!({
+                    "type": "toast",
+                    "level": "warn",
+                    "message": format!("{} disconnected — waiting for them to reconnect…", departed.display_name)
                 }));
             }
 

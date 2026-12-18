@@ -28,6 +28,7 @@ import {
   RoomSnapshot,
 } from '../types';
 import { AmbienceKind } from '../lib/soundEngine';
+import { SignalBars, UserAvatar } from './Avatars';
 
 interface SocialSidebarProps {
   room: RoomSnapshot;
@@ -61,12 +62,14 @@ interface SocialSidebarProps {
 const REACTIONS = ['😂', '😮', '❤️', '🔥', '😭', '👏'];
 
 const SOUNDBOARD_ITEMS = [
-  { id: 'applause', label: 'Applause' },
-  { id: 'rimshot', label: 'Ba-Dum-Tss' },
-  { id: 'cinema_horn', label: 'Cinema Horn' },
-  { id: 'gasp', label: 'Dramatic Gasp' },
-  { id: 'chime', label: 'Curtain Chime' },
-  { id: 'knock', label: 'Door Knock' },
+  { id: 'applause', label: '👏 Applause' },
+  { id: 'rimshot', label: '🥁 Ba-Dum-Tss' },
+  { id: 'cinema_horn', label: '🎺 Cinema Horn' },
+  { id: 'airhorn', label: '📣 Airhorn' },
+  { id: 'popcorn', label: '🍿 Popcorn Pop' },
+  { id: 'gasp', label: '😲 Dramatic Gasp' },
+  { id: 'chime', label: '🔔 Curtain Chime' },
+  { id: 'knock', label: '🚪 Door Knock' },
 ];
 
 export const SocialSidebar: React.FC<SocialSidebarProps> = ({
@@ -108,7 +111,20 @@ export const SocialSidebar: React.FC<SocialSidebarProps> = ({
   const [qUrl, setQUrl] = useState('');
   const [bmNote, setBmNote] = useState('');
   const [watchlistDraft, setWatchlistDraft] = useState(room.watchlist_md);
+  const [activeSoundId, setActiveSoundId] = useState<string | null>(null);
+  const [nowTick, setNowTick] = useState(Date.now());
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!room.disconnected_peers || room.disconnected_peers.length === 0) return;
+    const t = window.setInterval(() => setNowTick(Date.now()), 5000);
+    return () => clearInterval(t);
+  }, [room.disconnected_peers]);
+
+  const avatarLookup = (uid: string) =>
+    room.participants.find((p) => p.user_id === uid)?.avatar_data_url ||
+    room.disconnected_peers?.find((p) => p.user_id === uid)?.avatar_data_url ||
+    null;
 
   useEffect(() => {
     setWatchlistDraft(room.watchlist_md);
@@ -207,9 +223,7 @@ export const SocialSidebar: React.FC<SocialSidebarProps> = ({
             ) : (
               messages.map((m) => (
                 <div key={m.id} className="chat-row">
-                  <div className="chat-avatar" style={{ background: m.sender_color }}>
-                    {m.sender_name.slice(0, 2).toUpperCase()}
-                  </div>
+                  <UserAvatar name={m.sender_name} color={m.sender_color} avatarUrl={avatarLookup(m.sender_id)} size={28} />
                   <div className="chat-body">
                     <div style={{ display: 'flex', alignItems: 'center', gap: 7, marginBottom: 1 }}>
                       <span style={{ fontWeight: 600, fontSize: 12.5, color: 'var(--text-primary)' }}>
@@ -373,33 +387,51 @@ export const SocialSidebar: React.FC<SocialSidebarProps> = ({
                   gap: 6,
                 }}
               >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
-                    <div className="chat-avatar" style={{ background: p.avatar_color }}>
-                      {p.display_name.slice(0, 2).toUpperCase()}
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
+                    <div style={{ position: 'relative' }}>
+                      <UserAvatar name={p.display_name} color={p.avatar_color} avatarUrl={p.avatar_data_url} size={32} />
+                      <span
+                        style={{
+                          position: 'absolute',
+                          bottom: -1,
+                          right: -1,
+                          width: 9,
+                          height: 9,
+                          borderRadius: '50%',
+                          background: '#34D399',
+                          border: '2px solid var(--bg-elevated)',
+                        }}
+                        title="Online"
+                      />
                     </div>
-                    <div>
+                    <div style={{ minWidth: 0 }}>
                       <div style={{ fontSize: 13, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 5 }}>
-                        {p.display_name}
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {p.display_name}
+                        </span>
+                        {isSelf && <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>(you)</span>}
                         {p.role === 'host' && <Crown size={12} color="#e5a00d" />}
                         {p.role === 'mod' && <Shield size={12} color="var(--ok)" />}
                       </div>
-                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }} className="mono">
-                        {p.seat_index !== null ? `Seat ${p.seat_index + 1}` : 'Spectator'}
-                        {p.status_text ? ` • ${p.status_text}` : ''}
-                        {p.rtt_ms > 0 ? ` • ${p.rtt_ms}ms` : ''}
+                      <div style={{ fontSize: 11, color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <span>{p.seat_index !== null ? `Seat ${p.seat_index + 1}` : 'Spectator'}</span>
+                        {p.status_text && <span>• {p.status_text}</span>}
                       </div>
                     </div>
                   </div>
-                  {!isSelf && (
-                    <button
-                      className="btn btn-sm btn-ghost"
-                      onClick={() => onAddFriend(p.user_id, p.display_name, p.avatar_color)}
-                      title="Save as Watch Partner"
-                    >
-                      <UserCheck size={13} />
-                    </button>
-                  )}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, shrink: 0 } as React.CSSProperties}>
+                    <SignalBars rttMs={p.rtt_ms} online showLabel />
+                    {!isSelf && (
+                      <button
+                        className="btn btn-sm btn-ghost"
+                        onClick={() => onAddFriend(p.user_id, p.display_name, p.avatar_color)}
+                        title="Save as Watch Partner"
+                      >
+                        <UserCheck size={13} />
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {p.local_file ? (
@@ -438,6 +470,72 @@ export const SocialSidebar: React.FC<SocialSidebarProps> = ({
               </div>
             );
           })}
+
+          {room.disconnected_peers && room.disconnected_peers.length > 0 && (
+            <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div
+                style={{
+                  fontSize: 11,
+                  fontWeight: 600,
+                  textTransform: 'uppercase',
+                  letterSpacing: '0.06em',
+                  color: '#ff8085',
+                  padding: '0 4px',
+                }}
+              >
+                Disconnected ({room.disconnected_peers.length})
+              </div>
+              {room.disconnected_peers.map((dp) => {
+                const agoSec = Math.max(1, Math.floor((nowTick - dp.disconnected_at_ms) / 1000));
+                const agoLabel =
+                  agoSec < 60 ? `${agoSec}s ago` : `${Math.floor(agoSec / 60)}m ago`;
+                return (
+                  <div
+                    key={dp.user_id}
+                    style={{
+                      padding: '8px',
+                      borderRadius: 9,
+                      background: 'rgba(248, 113, 113, 0.06)',
+                      border: '1px solid rgba(248, 113, 113, 0.18)',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 8,
+                      opacity: 0.85,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
+                      <div style={{ position: 'relative', filter: 'grayscale(0.5)' }}>
+                        <UserAvatar name={dp.display_name} color={dp.avatar_color} avatarUrl={dp.avatar_data_url} size={30} />
+                        <span
+                          style={{
+                            position: 'absolute',
+                            bottom: -1,
+                            right: -1,
+                            width: 9,
+                            height: 9,
+                            borderRadius: '50%',
+                            background: '#F87171',
+                            border: '2px solid var(--bg-elevated)',
+                          }}
+                          title="Disconnected"
+                        />
+                      </div>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-secondary)' }}>
+                          {dp.display_name}
+                        </div>
+                        <div style={{ fontSize: 11, color: '#ff8085' }}>
+                          Disconnected {agoLabel}
+                        </div>
+                      </div>
+                    </div>
+                    <SignalBars online={false} showLabel />
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 
@@ -588,14 +686,41 @@ export const SocialSidebar: React.FC<SocialSidebarProps> = ({
           </div>
 
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-            {SOUNDBOARD_ITEMS.map((s) => (
-              <button key={s.id} className="btn btn-sm" onClick={() => onPlaySound(s.id)}>
-                {s.label}
-              </button>
-            ))}
+            {SOUNDBOARD_ITEMS.map((s) => {
+              const active = activeSoundId === s.id;
+              return (
+                <button
+                  key={s.id}
+                  className={`btn btn-sm ${active ? 'btn-primary' : ''}`}
+                  onClick={() => {
+                    setActiveSoundId(s.id);
+                    onPlaySound(s.id);
+                    window.setTimeout(() => {
+                      setActiveSoundId((cur) => (cur === s.id ? null : cur));
+                    }, 550);
+                  }}
+                >
+                  {s.label}
+                </button>
+              );
+            })}
           </div>
 
-          <div style={{ fontWeight: 600, fontSize: 12.5, marginTop: 10 }}>Ambient Soundscapes</div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 10 }}>
+            <span style={{ fontWeight: 600, fontSize: 12.5 }}>Ambient Soundscapes</span>
+            {Object.values(ambience).some((v) => v > 0) && (
+              <button
+                className="btn btn-sm btn-ghost"
+                onClick={() => {
+                  (['rain', 'fireplace', 'projector', 'cafe'] as AmbienceKind[]).forEach((k) =>
+                    onAmbienceChange(k, 0)
+                  );
+                }}
+              >
+                Mute All
+              </button>
+            )}
+          </div>
           {(
             [
               ['rain', 'Window Rain'],

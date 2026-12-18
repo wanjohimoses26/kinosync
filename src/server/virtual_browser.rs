@@ -53,11 +53,50 @@ pub struct VirtualBrowserSession {
 }
 
 impl VirtualBrowserSession {
+    fn portable_browser_dir() -> PathBuf {
+        data_dir().join("bin").join("browser")
+    }
+
+    fn find_portable_binary() -> Option<PathBuf> {
+        let base = Self::portable_browser_dir();
+        let target_names: &[&str] = if cfg!(target_os = "windows") {
+            &["chrome-headless-shell.exe", "chrome.exe"]
+        } else {
+            &["chrome-headless-shell", "chrome"]
+        };
+        for name in target_names {
+            let direct = base.join(name);
+            if direct.is_file() {
+                return Some(direct);
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(&base) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    for name in target_names {
+                        let nested = p.join(name);
+                        if nested.is_file() {
+                            return Some(nested);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn find_browser_binary() -> Option<PathBuf> {
+        if let Some(portable) = Self::find_portable_binary() {
+            return Some(portable);
+        }
+
         let candidates: &[&str] = if cfg!(target_os = "windows") {
             &[
                 r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
                 r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
                 r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
             ]
         } else if cfg!(target_os = "macos") {
@@ -66,6 +105,7 @@ impl VirtualBrowserSession {
                 "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
                 "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
                 "/Applications/Chromium.app/Contents/MacOS/Chromium",
+                "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi",
             ]
         } else {
             &[
@@ -75,6 +115,8 @@ impl VirtualBrowserSession {
                 "google-chrome-stable",
                 "brave-browser",
                 "microsoft-edge",
+                "vivaldi",
+                "opera",
             ]
         };
 
@@ -95,15 +137,159 @@ impl VirtualBrowserSession {
         None
     }
 
-    pub async fn start(initial_url: String) -> Result<Arc<Self>, String> {
-        let browser_bin = Self::find_browser_binary().ok_or_else(|| {
-            "No Chromium/Chrome/Edge/Brave binary found on the host computer for Virtual Browser mode."
-                .to_string()
-        })?;
+    pub async fn ensure_browser_binary() -> Result<PathBuf, String> {
+        if let Some(existing) = Self::find_browser_binary() {
+            return Ok(existing);
+        }
 
-        // Find an ephemeral port for local CDP
+        static DOWNLOAD_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        let _guard = DOWNLOAD_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+
+        if let Some(existing) = Self::find_browser_binary() {
+            return Ok(existing);
+        }
+
+        let platform = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            "linux64"
+        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            "mac-arm64"
+        } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            "mac-x64"
+        } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            "win64"
+        } else {
+            return Err(
+                "Automatic browser setup is unavailable for this CPU architecture. Please use YouTube or Paste Link instead."
+                    .to_string(),
+            );
+        };
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(180))
+            .build()
+            .map_err(|e| format!("Network setup failed: {e}"))?;
+
+        let manifest: Value = client
+            .get("https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json")
+            .send()
+            .await
+            .map_err(|_| "Could not reach download server to set up Shared Browser. Check your internet connection.".to_string())?
+            .json()
+            .await
+            .map_err(|_| "Could not read browser setup manifest.".to_string())?;
+
+        let dl_url = manifest
+            .pointer("/channels/Stable/downloads/chrome-headless-shell")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                arr.iter().find(|entry| {
+                    entry.get("platform").and_then(|p| p.as_str()) == Some(platform)
+                })
+            })
+            .and_then(|entry| entry.get("url").and_then(|u| u.as_str()))
+            .ok_or_else(|| "Could not find a portable browser download for this system.".to_string())?
+            .to_string();
+
+        let dir = Self::portable_browser_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let zip_path = dir.join("portable-browser.zip");
+
+        let resp = client
+            .get(&dl_url)
+            .send()
+            .await
+            .map_err(|_| "Shared Browser download failed. Please check your internet and try again.".to_string())?;
+        if !resp.status().is_success() {
+            return Err("Shared Browser download server returned an error. Please try again.".to_string());
+        }
+
+        let mut file = tokio::fs::File::create(&zip_path)
+            .await
+            .map_err(|e| format!("Could not save Shared Browser runtime: {e}"))?;
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let data = chunk.map_err(|_| "Shared Browser download was interrupted. Please try again.".to_string())?;
+            tokio::io::AsyncWriteExt::write_all(&mut file, &data)
+                .await
+                .map_err(|e| format!("Disk write error during browser setup: {e}"))?;
+        }
+        drop(file);
+
+        let dir_str = dir.to_string_lossy().to_string();
+        let zip_str = zip_path.to_string_lossy().to_string();
+
+        #[cfg(target_os = "windows")]
+        let extract_ok = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!(
+                    "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
+                    zip_str, dir_str
+                ),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+        #[cfg(not(target_os = "windows"))]
+        let extract_ok = {
+            let unzip_ok = Command::new("unzip")
+                .args(["-oq", &zip_str, "-d", &dir_str])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if unzip_ok {
+                true
+            } else {
+                Command::new("python3")
+                    .args(["-m", "zipfile", "-e", &zip_str, &dir_str])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            }
+        };
+
+        let _ = std::fs::remove_file(&zip_path);
+        if !extract_ok {
+            return Err("Could not unpack the built-in Shared Browser. Please try again.".to_string());
+        }
+
+        let bin = Self::find_portable_binary()
+            .ok_or_else(|| "Built-in Shared Browser setup finished, but executable was missing.".to_string())?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(&bin) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                let _ = std::fs::set_permissions(&bin, perms);
+            }
+        }
+
+        Ok(bin)
+    }
+
+    pub async fn start(initial_url: String) -> Result<Arc<Self>, String> {
+        let browser_bin = Self::ensure_browser_binary().await?;
+
+        // Find an ephemeral port for local internal control
         let listener = std::net::TcpListener::bind("127.0.0.1:0")
-            .map_err(|e| format!("Failed binding CDP port: {e}"))?;
+            .map_err(|e| format!("Could not reserve a local port for Shared Browser: {e}"))?;
         let cdp_port = listener.local_addr().map_err(|e| e.to_string())?.port();
         drop(listener);
 
@@ -111,30 +297,37 @@ impl VirtualBrowserSession {
         let _ = std::fs::create_dir_all(&profile_dir);
 
         let safe_url = sanitize_nav_url(&initial_url);
+        let is_headless_shell = browser_bin
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.contains("headless-shell"))
+            .unwrap_or(false);
 
         let mut cmd = Command::new(&browser_bin);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .args([
-                "--headless=new",
-                "--disable-extensions",
-                "--disable-component-extensions-with-background-pages",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-gpu-sandbox",
-                "--disable-background-timer-throttling",
-                "--autoplay-policy=no-user-gesture-required",
-                "--window-size=1280,720",
-                &format!("--remote-debugging-port={cdp_port}"),
-                &format!("--user-data-dir={}", profile_dir.display()),
-                &safe_url,
-            ]);
+            .kill_on_drop(true);
+        if !is_headless_shell {
+            cmd.arg("--headless=new");
+        }
+        cmd.args([
+            "--disable-extensions",
+            "--disable-component-extensions-with-background-pages",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-gpu-sandbox",
+            "--disable-background-timer-throttling",
+            "--autoplay-policy=no-user-gesture-required",
+            "--window-size=1280,720",
+            &format!("--remote-debugging-port={cdp_port}"),
+            &format!("--user-data-dir={}", profile_dir.display()),
+            &safe_url,
+        ]);
 
         let child: Child = cmd
             .spawn()
-            .map_err(|e| format!("Failed starting Virtual Browser: {e}"))?;
+            .map_err(|e| format!("Could not start Shared Browser: {e}"))?;
         let pid = child.id();
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<VBrowserInput>(64);
@@ -245,10 +438,10 @@ impl VirtualBrowserSession {
             sleep(Duration::from_millis(200)).await;
         }
 
-        let ws_target = ws_url.ok_or_else(|| "Timed out connecting to Chromium CDP".to_string())?;
+        let ws_target = ws_url.ok_or_else(|| "Shared Browser took too long to start — please try again.".to_string())?;
         let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_target)
             .await
-            .map_err(|e| format!("CDP WebSocket failed: {e}"))?;
+            .map_err(|e| format!("Shared Browser connection failed: {e}"))?;
         let (mut write, mut read) = ws_stream.split();
 
         let mut next_id: u64 = 1;

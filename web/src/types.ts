@@ -53,6 +53,14 @@ export interface KnockRequest {
   requested_at: number;
 }
 
+export interface DisconnectedPeer {
+  user_id: string;
+  display_name: string;
+  avatar_color: string;
+  avatar_data_url?: string | null;
+  disconnected_at_ms: number;
+}
+
 export interface FileMatchSummary {
   status: 'idle' | 'waiting' | 'exact_match' | 'compatible_duration' | 'duration_mismatch';
   message: string;
@@ -141,6 +149,7 @@ export interface RoomSnapshot {
   watchlist_md: string;
   media: MediaSyncState;
   participants: Participant[];
+  disconnected_peers?: DisconnectedPeer[];
   pending_knocks: KnockRequest[];
   file_match: FileMatchSummary;
   pomodoro: PomodoroState;

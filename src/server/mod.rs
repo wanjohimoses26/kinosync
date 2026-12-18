@@ -59,6 +59,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/status", get(api_status))
         .route("/api/rooms", get(api_list_rooms))
         .route("/api/rooms/create", post(api_create_room))
+        .route("/api/rooms/{slug}", delete(api_delete_room))
         .route("/api/rooms/{slug}/verify", post(api_verify_room))
         .route("/api/rooms/{slug}/chat", get(api_get_chat))
         .route("/api/rooms/{slug}/queue", get(api_get_queue))
@@ -180,7 +181,7 @@ async fn api_status(
         "rss_mb": (current_rss_mb() * 10.0).round() / 10.0,
         "is_host_machine": is_host_machine,
         "movies_folder": movies_library_dir().display().to_string(),
-        "vbrowser_available": VirtualBrowserSession::find_browser_binary().is_some(),
+        "vbrowser_available": true,
         "ffmpeg_available": which_ffmpeg()
     }))
 }
@@ -237,6 +238,27 @@ async fn api_create_room(
         )
         .await;
     Json(json!({ "room": summary }))
+}
+
+async fn api_delete_room(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_local_request(&headers, addr) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "Only the host can delete rooms." })),
+        );
+    }
+    match state.hub.delete_room(&slug).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        ),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1366,13 +1388,15 @@ async fn handle_ws_connection(
             } else {
                 None
             };
+            let prev_disconnected = r.disconnected_peers.remove(&user_id);
+            let carried_avatar = prev_disconnected.as_ref().and_then(|d| d.avatar_data_url.clone());
             r.participants.insert(
                 user_id.clone(),
                 Participant {
                     user_id: user_id.clone(),
                     display_name: display_name.clone(),
                     avatar_color: avatar_color.clone(),
-                    avatar_data_url: None,
+                    avatar_data_url: carried_avatar,
                     status_text: String::new(),
                     role,
                     seat_index: seat,
@@ -1410,9 +1434,20 @@ async fn handle_ws_connection(
                 &json!({
                     "type": "peer_joined",
                     "user_id": user_id,
-                    "display_name": display_name
+                    "display_name": display_name,
+                    "reconnected": prev_disconnected.is_some()
                 }),
             );
+            if prev_disconnected.is_some() {
+                r.broadcast_except(
+                    &user_id,
+                    &json!({
+                        "type": "toast",
+                        "level": "ok",
+                        "message": format!("{display_name} is back online!")
+                    }),
+                );
+            }
             r.broadcast_snapshot();
             (r.id.clone(), rx, false)
         }
@@ -1524,9 +1559,11 @@ async fn handle_client_event(
             let client_ts = val.get("client_ts").and_then(|v| v.as_i64()).unwrap_or(0);
             let rtt = val.get("last_rtt_ms").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             let mut r = room_arc.write().await;
+            let mut rtt_updated = false;
             if let Some(p) = r.participants.get_mut(user_id) {
                 if rtt > 0 {
                     p.rtt_ms = rtt;
+                    rtt_updated = true;
                 }
             }
             r.send_to_user(
@@ -1537,6 +1574,13 @@ async fn handle_client_event(
                     "server_ts": now_ms
                 }),
             );
+            if rtt_updated {
+                r.broadcast_json(&json!({
+                    "type": "peer_rtt",
+                    "user_id": user_id,
+                    "rtt_ms": rtt
+                }));
+            }
         }
 
         // Media Playback Sync (Play / Pause / Seek / Rate / Load)
@@ -1786,6 +1830,14 @@ async fn handle_client_event(
                 r.media.active_app = "virtual_browser".to_string();
                 r.media.vbrowser_url = start_url.clone();
             }
+            if VirtualBrowserSession::find_browser_binary().is_none() {
+                let r = room_arc.read().await;
+                r.broadcast_json(&json!({
+                    "type": "toast",
+                    "level": "info",
+                    "message": "Setting up Shared Browser for the first time (automatic, takes a few seconds)…"
+                }));
+            }
             match VirtualBrowserSession::start(start_url).await {
                 Ok(sess) => {
                     let mut frame_rx = sess.subscribe();
@@ -1994,6 +2046,13 @@ async fn handle_client_event(
                 if let Some(v) = val.get("avatar_color").and_then(|v| v.as_str()) {
                     p.avatar_color = v.to_string();
                 }
+                if let Some(v) = val.get("avatar_data_url").and_then(|v| v.as_str()) {
+                    if v.is_empty() {
+                        p.avatar_data_url = None;
+                    } else if v.starts_with("data:image/") && v.len() <= 90_000 {
+                        p.avatar_data_url = Some(v.to_string());
+                    }
+                }
                 if let Some(v) = val.get("ready_for_countdown").and_then(|v| v.as_bool()) {
                     p.ready_for_countdown = v;
                 }
@@ -2103,7 +2162,8 @@ async fn handle_client_event(
             r.broadcast_json(&json!({
                 "type": "soundboard_play",
                 "sound_id": sound_id,
-                "from": name
+                "from": name,
+                "sender_id": user_id
             }));
         }
 
@@ -2330,9 +2390,8 @@ async fn handle_client_event(
                     Some(hash_password(pw.trim()))
                 };
             }
-            if r.persistent {
-                let _ = state.hub.db.upsert_room(&r.to_record());
-            }
+            r.persistent = true;
+            let _ = state.hub.db.upsert_room(&r.to_record());
             r.broadcast_snapshot();
         }
 

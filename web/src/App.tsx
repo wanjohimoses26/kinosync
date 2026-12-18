@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { ServerStatus } from './types';
 import { LobbyView } from './components/LobbyView';
 import { RoomView } from './components/RoomView';
+import { defaultAvatarForName } from './components/Avatars';
 
 function getOrCreateLocalIdentity() {
   let uid = localStorage.getItem('kinosync_uid');
@@ -11,7 +12,9 @@ function getOrCreateLocalIdentity() {
   }
   const name = localStorage.getItem('kinosync_name') || `Viewer ${uid.slice(-4).toUpperCase()}`;
   const color = localStorage.getItem('kinosync_color') || '#E5A93C';
-  return { uid, name, color };
+  const storedAvatar = localStorage.getItem('kinosync_avatar');
+  const avatarUrl = storedAvatar !== null ? storedAvatar : defaultAvatarForName(name);
+  return { uid, name, color, avatarUrl };
 }
 
 function parseSlugFromLocation(): string | null {
@@ -25,6 +28,7 @@ export const App: React.FC = () => {
   const [userId] = useState(initial.uid);
   const [displayName, setDisplayName] = useState(initial.name);
   const [avatarColor, setAvatarColor] = useState(initial.color);
+  const [avatarUrl, setAvatarUrl] = useState(initial.avatarUrl);
   const [status, setStatus] = useState<ServerStatus | null>(null);
   const [activeSlug, setActiveSlug] = useState<string | null>(parseSlugFromLocation);
   const [roomPassword, setRoomPassword] = useState<string | undefined>(undefined);
@@ -52,11 +56,19 @@ export const App: React.FC = () => {
     };
   }, [fetchStatus]);
 
-  const handleUpdateProfile = (name: string, color: string) => {
+  const handleUpdateProfile = (name: string, color: string, nextAvatarUrl?: string) => {
     setDisplayName(name);
     setAvatarColor(color);
     localStorage.setItem('kinosync_name', name);
     localStorage.setItem('kinosync_color', color);
+    if (nextAvatarUrl !== undefined) {
+      setAvatarUrl(nextAvatarUrl);
+      try {
+        localStorage.setItem('kinosync_avatar', nextAvatarUrl);
+      } catch {
+        // ignore storage quota errors
+      }
+    }
   };
 
   const handleEnterRoom = (slug: string, password?: string) => {
@@ -79,6 +91,7 @@ export const App: React.FC = () => {
         userId={userId}
         displayName={displayName}
         avatarColor={avatarColor}
+        avatarUrl={avatarUrl}
         status={status}
         onUpdateProfile={handleUpdateProfile}
         onExitLobby={handleExitLobby}
@@ -91,6 +104,7 @@ export const App: React.FC = () => {
       status={status}
       profileName={displayName}
       profileColor={avatarColor}
+      profileAvatarUrl={avatarUrl}
       onUpdateProfile={handleUpdateProfile}
       onEnterRoom={handleEnterRoom}
       onRefreshStatus={() => void fetchStatus()}
