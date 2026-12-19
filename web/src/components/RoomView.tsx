@@ -40,6 +40,7 @@ import {
   QueueItemRecord,
   RoomDropFile,
   RoomSnapshot,
+  SavedProfile,
   ServerStatus,
   WatchHistoryEntry,
   WhiteboardStroke,
@@ -71,8 +72,13 @@ interface RoomViewProps {
   displayName: string;
   avatarColor: string;
   avatarUrl: string;
+  statusText: string;
+  profileRestored: boolean;
+  savedProfiles: SavedProfile[];
   status: ServerStatus | null;
-  onUpdateProfile: (name: string, color: string, avatarUrl?: string) => void;
+  onUpdateProfile: (name: string, color: string, avatarUrl?: string, statusText?: string) => void;
+  onRestoreProfile: (prof: SavedProfile) => void;
+  onForgetProfile: (userId: string) => void;
   onExitLobby: () => void;
 }
 
@@ -97,8 +103,13 @@ export const RoomView: React.FC<RoomViewProps> = ({
   displayName,
   avatarColor,
   avatarUrl,
+  statusText,
+  profileRestored,
+  savedProfiles,
   status,
   onUpdateProfile,
+  onRestoreProfile,
+  onForgetProfile,
   onExitLobby,
 }) => {
   const [room, setRoom] = useState<RoomSnapshot | null>(null);
@@ -183,12 +194,20 @@ export const RoomView: React.FC<RoomViewProps> = ({
   const [showMoreMenu, setShowMoreMenu] = useState(false);
   const [showGuide, setShowGuide] = useState(false);
   const [showProfileModal, setShowProfileModal] = useState(
-    () => !localStorage.getItem('kinosync_name_set')
+    () => !profileRestored && !localStorage.getItem('kinosync_name_set')
   );
+  const manualProfileOpenRef = useRef(false);
   const [nickDraft, setNickDraft] = useState(displayName);
   const [colorDraft, setColorDraft] = useState(avatarColor);
   const [avatarDraft, setAvatarDraft] = useState(avatarUrl);
-  const [statusDraft, setStatusDraft] = useState('');
+  const [statusDraft, setStatusDraft] = useState(statusText);
+
+  // If App auto-restored the user's saved profile from server right after mount, dismiss the initial welcome prompt automatically!
+  useEffect(() => {
+    if (profileRestored && !manualProfileOpenRef.current) {
+      setShowProfileModal(false);
+    }
+  }, [profileRestored]);
   const [streamQuality, setStreamQuality] = useState<'native' | 'high' | 'smooth'>('native');
   const [bufferedAheadSec, setBufferedAheadSec] = useState(0);
   const [remoteSyncNonce, setRemoteSyncNonce] = useState(0);
@@ -1258,9 +1277,11 @@ export const RoomView: React.FC<RoomViewProps> = ({
           <button
             className="btn btn-sm btn-ghost"
             onClick={() => {
+              manualProfileOpenRef.current = true;
               setNickDraft(displayName);
               setColorDraft(avatarColor);
               setAvatarDraft(avatarUrl);
+              setStatusDraft(statusText);
               setShowProfileModal(true);
             }}
             title="Edit your nickname, profile picture & status"
@@ -1609,6 +1630,7 @@ export const RoomView: React.FC<RoomViewProps> = ({
                   onQueueVideo={(url, title) =>
                     sendEvent({ type: 'queue_add', title, url, media_type: 'youtube' })
                   }
+                  onOpenInSharedBrowser={(url) => sendEvent({ type: 'vbrowser_start', url })}
                   onBackToLocal={() => sendEvent({ type: 'switch_app', app: 'twin_play', url: '', title: '' })}
                   onOpenApps={() => setShowAppLauncher(true)}
                   onTimeUpdate={(cur, dur) => {
@@ -2467,7 +2489,13 @@ export const RoomView: React.FC<RoomViewProps> = ({
       {showGuide && <QuickGuideModal onClose={() => setShowGuide(false)} />}
 
       {showProfileModal && (
-        <div className="modal-backdrop" onClick={() => setShowProfileModal(false)}>
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            manualProfileOpenRef.current = false;
+            setShowProfileModal(false);
+          }}
+        >
           <form
             className="modal-panel"
             style={{ maxWidth: 460 }}
@@ -2475,23 +2503,108 @@ export const RoomView: React.FC<RoomViewProps> = ({
             onSubmit={(e) => {
               e.preventDefault();
               const clean = nickDraft.trim() || displayName;
+              const cleanStatus = statusDraft.trim();
               localStorage.setItem('kinosync_name_set', '1');
-              onUpdateProfile(clean, colorDraft, avatarDraft);
+              onUpdateProfile(clean, colorDraft, avatarDraft, cleanStatus);
               sendEvent({
                 type: 'media_presence',
                 display_name: clean,
                 avatar_color: colorDraft,
                 avatar_data_url: avatarDraft,
-                status_text: statusDraft.trim(),
+                status_text: cleanStatus,
               });
+              manualProfileOpenRef.current = false;
               setShowProfileModal(false);
-              pushToast(`Profile updated for ${clean}`, 'ok');
+              pushToast(`Profile saved for ${clean}`, 'ok');
             }}
           >
             <div style={{ fontWeight: 700, fontSize: 16 }}>Your Profile &amp; Avatar</div>
             <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-              Upload a custom profile picture or pick a built-in avatar your watchmates will see everywhere.
+              Your profile is remembered automatically so you don&apos;t have to set it up again when rejoining.
             </div>
+            {savedProfiles.length > 0 && (
+              <div
+                style={{
+                  padding: '9px 10px',
+                  borderRadius: 10,
+                  background: 'rgba(255,255,255,0.03)',
+                  border: '1px solid var(--border-subtle)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                }}
+              >
+                <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)' }}>
+                  Welcome back! Tap your saved profile to restore:
+                </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                  {savedProfiles.slice(0, 8).map((sp) => (
+                    <div
+                      key={sp.user_id}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 5,
+                        padding: '3px 8px 3px 4px',
+                        borderRadius: 99,
+                        background: sp.user_id === userId ? 'rgba(255,255,255,0.12)' : 'var(--bg-card)',
+                        border:
+                          sp.user_id === userId
+                            ? '1px solid rgba(255,255,255,0.5)'
+                            : '1px solid var(--border-subtle)',
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onRestoreProfile(sp);
+                          manualProfileOpenRef.current = false;
+                          setShowProfileModal(false);
+                          pushToast(`Welcome back, ${sp.display_name}!`, 'ok');
+                        }}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          background: 'transparent',
+                          border: 'none',
+                          color: 'var(--text-primary)',
+                          fontSize: 12.5,
+                          fontWeight: 500,
+                          cursor: 'pointer',
+                          padding: 0,
+                        }}
+                      >
+                        <UserAvatar
+                          name={sp.display_name}
+                          color={sp.avatar_color}
+                          avatarUrl={sp.avatar_data_url}
+                          size={22}
+                        />
+                        <span>{sp.display_name}</span>
+                      </button>
+                      {sp.user_id !== userId && (
+                        <button
+                          type="button"
+                          onClick={() => onForgetProfile(sp.user_id)}
+                          style={{
+                            background: 'transparent',
+                            border: 'none',
+                            color: 'var(--text-muted)',
+                            cursor: 'pointer',
+                            padding: '0 2px',
+                            fontSize: 12,
+                          }}
+                          title={`Forget ${sp.display_name}`}
+                        >
+                          ×
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
             <AvatarPicker
               name={nickDraft || displayName}
               avatarUrl={avatarDraft}
@@ -2520,7 +2633,14 @@ export const RoomView: React.FC<RoomViewProps> = ({
               />
             </label>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-              <button type="button" className="btn" onClick={() => setShowProfileModal(false)}>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  manualProfileOpenRef.current = false;
+                  setShowProfileModal(false);
+                }}
+              >
                 Keep Current
               </button>
               <button type="submit" className="btn btn-primary">

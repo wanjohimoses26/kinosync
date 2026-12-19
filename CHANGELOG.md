@@ -2,6 +2,14 @@
 
 All notable changes to KinoSync are documented here. Notes for the next release go under `## [Unreleased]
 
+## [1.1.1] - 2026-12-19
+
+### Fixed YouTube & Embeds on PCs, Realistic Theater Applause & Remembered Profiles Across Rejoins
+- **Fixed YouTube (Error 153) & Embedded Players on PCs:** Changed the built-in server's `Referrer-Policy` from `no-referrer` to `strict-origin-when-cross-origin`, added the matching `<meta name="referrer">` tag, and switched YouTube playback to a direct referrer-safe `<iframe>` bound to the YouTube IFrame API (fixing YouTube, Vimeo, Twitch, Dailymotion, and SoundCloud embeds on PCs). Added smart `onError` recovery with a 1-click **Watch in Shared Browser** button whenever a video's uploader disables embedding.
+- **Realistic Theater Crowd Applause & Upgraded Sound Effects:** Replaced the robotic white-noise clap loop with a pre-rendered stereo cinema audience applause engine (24 distinct clappers with 4-tap micro-slap palm transients, per-person palm-cavity formants, stereo seating spread, and warm theater room convolution reverb), plus upgraded **Dramatic Gasp**, **Popcorn Pop**, and **Door Knock**.
+- **Remembered Profiles Forever (Even Across Changing Tunnel Links & Browsers):** Profiles (nickname, custom photo/avatar, ring color, status) are now saved automatically to the host's SQLite database (`POST /api/profile` & WebSocket presence). Returning host sessions auto-restore silently even in a different browser, and friends rejoining on a brand-new tunnel URL get a 1-tap **"Welcome back! Tap your saved profile to restore"** bar so they never have to re-enter their name or re-upload their photo.
+- **Desktop App Window Safety:** Ensured the desktop app window launcher only picks a full graphical browser (never a downloaded headless-shell binary).
+
 ## [1.1.0] - 2026-12-18
 
 ### Real Soundboard Audio, Custom Avatars, Live Wi-Fi Signal Bars, Reliable Rooms & Universal Built-In Browser
@@ -14,6 +22,14 @@ All notable changes to KinoSync are documented here. Notes for the next release 
 A line `min_version: X.Y.Z` or `critical: true` inside a release's notes makes the app show a stronger update prompt (those lines are hidden from users).
 
 ## [Unreleased]
+
+## [1.1.1] - 2026-12-19
+
+### Fixed YouTube & Embeds on PCs, Realistic Theater Applause & Remembered Profiles Across Rejoins
+- **Fixed YouTube (Error 153) & Embedded Players on PCs:** Changed the built-in server's `Referrer-Policy` from `no-referrer` to `strict-origin-when-cross-origin`, added the matching `<meta name="referrer">` tag, and switched YouTube playback to a direct referrer-safe `<iframe>` bound to the YouTube IFrame API (fixing YouTube, Vimeo, Twitch, Dailymotion, and SoundCloud embeds on PCs). Added smart `onError` recovery with a 1-click **Watch in Shared Browser** button whenever a video's uploader disables embedding.
+- **Realistic Theater Crowd Applause & Upgraded Sound Effects:** Replaced the robotic white-noise clap loop with a pre-rendered stereo cinema audience applause engine (24 distinct clappers with 4-tap micro-slap palm transients, per-person palm-cavity formants, stereo seating spread, and warm theater room convolution reverb), plus upgraded **Dramatic Gasp**, **Popcorn Pop**, and **Door Knock**.
+- **Remembered Profiles Forever (Even Across Changing Tunnel Links & Browsers):** Profiles (nickname, custom photo/avatar, ring color, status) are now saved automatically to the host's SQLite database (`POST /api/profile` & WebSocket presence). Returning host sessions auto-restore silently even in a different browser, and friends rejoining on a brand-new tunnel URL get a 1-tap **"Welcome back! Tap your saved profile to restore"** bar so they never have to re-enter their name or re-upload their photo.
+- **Desktop App Window Safety:** Ensured the desktop app window launcher only picks a full graphical browser (never a downloaded headless-shell binary).
 
 ## [1.1.0] - 2026-12-18
 

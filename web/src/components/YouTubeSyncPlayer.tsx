@@ -7,7 +7,7 @@ declare global {
       Player: new (
         el: HTMLElement | string,
         opts: {
-          videoId: string;
+          videoId?: string;
           width?: string | number;
           height?: string | number;
           playerVars?: Record<string, string | number>;
@@ -15,6 +15,7 @@ declare global {
             onReady?: (e: { target: YTPlayer }) => void;
             onStateChange?: (e: { data: number; target: YTPlayer }) => void;
             onPlaybackRateChange?: (e: { data: number; target: YTPlayer }) => void;
+            onError?: (e: { data: number; target: YTPlayer }) => void;
           };
         }
       ) => YTPlayer;
@@ -430,6 +431,7 @@ interface WebEmbedStageProps {
   onSyncEmit: (action: 'play' | 'pause' | 'seek' | 'rate', posSec: number, durSec?: number, rate?: number) => void;
   onLoadNewUrl: (url: string, title?: string) => void;
   onQueueVideo?: (url: string, title: string) => void;
+  onOpenInSharedBrowser?: (url: string) => void;
   onBackToLocal?: () => void;
   onOpenApps?: () => void;
   onTimeUpdate: (posSec: number, durSec: number) => void;
@@ -447,6 +449,7 @@ export const WebEmbedStage: React.FC<WebEmbedStageProps> = ({
   onSyncEmit,
   onLoadNewUrl,
   onQueueVideo,
+  onOpenInSharedBrowser,
   onBackToLocal,
   onOpenApps,
   onTimeUpdate,
@@ -454,8 +457,10 @@ export const WebEmbedStage: React.FC<WebEmbedStageProps> = ({
   const [barInput, setBarInput] = useState('');
   const [browseOpen, setBrowseOpen] = useState(false);
   const [browseQuery, setBrowseQuery] = useState('');
+  const [embedError, setEmbedError] = useState<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
 
-  const ytContainerRef = useRef<HTMLDivElement | null>(null);
+  const ytIframeRef = useRef<HTMLIFrameElement | null>(null);
   const ytPlayerRef = useRef<YTPlayer | null>(null);
   // Monotonic suppression deadline & authoritative desired playback state — eliminates echo loops & self-play!
   const suppressUntilRef = useRef<number>(0);
@@ -476,8 +481,11 @@ export const WebEmbedStage: React.FC<WebEmbedStageProps> = ({
     }
   };
 
-  // True Bidirectional YouTube IFrame API Sync (Zero Echo Loops, Zero Auto-Play on Pause/Seek!)
+  // True Bidirectional YouTube IFrame API Sync attached to a real referrer-safe <iframe>!
+  // This ensures Referrer-Policy: strict-origin-when-cross-origin (preventing YouTube Error 153 on PCs)
+  // AND guarantees the video still plays even if youtube.com/iframe_api is slow to load.
   useEffect(() => {
+    setEmbedError(null);
     if (source.kind !== 'youtube') return;
     let cancelled = false;
     let pollId: number | null = null;
@@ -485,28 +493,20 @@ export const WebEmbedStage: React.FC<WebEmbedStageProps> = ({
     lastKnownTimeRef.current = positionSec;
 
     loadYouTubeApi().then(() => {
-      if (cancelled || !ytContainerRef.current || !window.YT?.Player) return;
-      ytPlayerRef.current?.destroy();
-      const mount = document.createElement('div');
-      ytContainerRef.current.innerHTML = '';
-      ytContainerRef.current.appendChild(mount);
+      const iframeEl = ytIframeRef.current;
+      if (cancelled || !iframeEl || !window.YT?.Player) return;
+      try {
+        ytPlayerRef.current?.destroy();
+      } catch {
+        // ignore
+      }
 
       suppressFor(1800);
-      const player = new window.YT.Player(mount, {
-        videoId: source.id,
-        width: '100%',
-        height: '100%',
-        playerVars: {
-          autoplay: playing ? 1 : 0,
-          start: Math.floor(positionSec),
-          rel: 0,
-          modestbranding: 1,
-          enablejsapi: 1,
-          origin: window.location.origin,
-        },
+      const player = new window.YT.Player(iframeEl, {
         events: {
           onReady: (ev) => {
             if (cancelled) return;
+            setEmbedError(null);
             const p = ev.target;
             suppressFor(1600);
             if (positionSec > 1) p.seekTo(positionSec, true);
@@ -514,6 +514,21 @@ export const WebEmbedStage: React.FC<WebEmbedStageProps> = ({
               p.playVideo();
             } else {
               p.pauseVideo();
+            }
+          },
+          onError: (ev) => {
+            if (cancelled) return;
+            const code = Number(ev.data || 0);
+            if (code === 101 || code === 150) {
+              setEmbedError(
+                'The uploader disabled embedded playback for this video. You can still watch it together in Shared Browser or pick another video.'
+              );
+            } else if (code === 100) {
+              setEmbedError('This YouTube video is private or no longer available.');
+            } else {
+              setEmbedError(
+                `YouTube player couldn’t start this video (code ${code}). Try Reload or open it in Shared Browser.`
+              );
             }
           },
           onStateChange: (ev) => {
@@ -584,9 +599,9 @@ export const WebEmbedStage: React.FC<WebEmbedStageProps> = ({
       }
       ytPlayerRef.current = null;
     };
-    // Only re-create YouTube player when video ID changes
+    // Only re-create YouTube player when video ID or manual reload changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [source.kind === 'youtube' ? source.id : '']);
+  }, [source.kind === 'youtube' ? source.id : '', reloadNonce]);
 
   // Apply ONLY remote (or initial) authoritative Play / Pause / Seek / Rate changes — NEVER re-run on NTP ping!
   useEffect(() => {
@@ -703,22 +718,82 @@ export const WebEmbedStage: React.FC<WebEmbedStageProps> = ({
 
       <div style={{ flex: 1, minHeight: 0, position: 'relative' }}>
         {source.kind === 'youtube' && (
-          <div
-            ref={ytContainerRef}
+          <iframe
+            key={`${source.id}-${reloadNonce}`}
+            ref={ytIframeRef}
+            id={`ks-yt-${source.id}-${reloadNonce}`}
+            title="YouTube Sync Player"
+            src={`https://www.youtube.com/embed/${encodeURIComponent(source.id)}?enablejsapi=1&rel=0&playsinline=1&modestbranding=1&origin=${encodeURIComponent(window.location.origin)}&start=${Math.floor(positionSec)}&autoplay=${playing ? 1 : 0}`}
+            referrerPolicy="strict-origin-when-cross-origin"
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
+            allowFullScreen
             style={{
               width: '100%',
               height: '100%',
+              border: 'none',
+              display: 'block',
               visibility: browseOpen ? 'hidden' : 'visible',
               pointerEvents: browseOpen ? 'none' : 'auto',
             }}
           />
         )}
 
+        {embedError && !browseOpen && (
+          <div
+            style={{
+              position: 'absolute',
+              inset: 0,
+              zIndex: 20,
+              background: 'rgba(11, 12, 16, 0.92)',
+              display: 'grid',
+              placeItems: 'center',
+              padding: 24,
+            }}
+          >
+            <div className="card" style={{ maxWidth: 440, textAlign: 'center', display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div style={{ fontWeight: 650, fontSize: 15 }}>Playback Restricted on This Video</div>
+              <div style={{ fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+                {embedError}
+              </div>
+              <div style={{ display: 'flex', gap: 8, justifyContent: 'center', flexWrap: 'wrap' }}>
+                {onOpenInSharedBrowser && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    onClick={() => onOpenInSharedBrowser(rawUrl)}
+                  >
+                    Watch in Shared Browser
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setEmbedError(null);
+                    setReloadNonce((n) => n + 1);
+                  }}
+                >
+                  Reload Player
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => setBrowseOpen(true)}
+                >
+                  Pick Another Video
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {source.kind === 'vimeo' && (
           <iframe
             title="Vimeo Sync Player"
             src={`https://player.vimeo.com/video/${source.id}?autoplay=${playing ? 1 : 0}#t=${Math.floor(positionSec)}s`}
+            referrerPolicy="strict-origin-when-cross-origin"
             allow="autoplay; fullscreen; picture-in-picture"
+            allowFullScreen
             style={{ width: '100%', height: '100%', border: 'none' }}
           />
         )}
@@ -726,7 +801,8 @@ export const WebEmbedStage: React.FC<WebEmbedStageProps> = ({
         {source.kind === 'twitch_channel' && (
           <iframe
             title="Twitch Live Channel"
-            src={`https://player.twitch.tv/?channel=${encodeURIComponent(source.channel)}&parent=${encodeURIComponent(parentHost)}&muted=false`}
+            src={`https://player.twitch.tv/?channel=${encodeURIComponent(source.channel)}&parent=${encodeURIComponent(parentHost)}&parent=localhost&parent=127.0.0.1&muted=false`}
+            referrerPolicy="strict-origin-when-cross-origin"
             allowFullScreen
             style={{ width: '100%', height: '100%', border: 'none' }}
           />
@@ -735,7 +811,8 @@ export const WebEmbedStage: React.FC<WebEmbedStageProps> = ({
         {source.kind === 'twitch_video' && (
           <iframe
             title="Twitch VOD"
-            src={`https://player.twitch.tv/?video=${encodeURIComponent(source.videoId)}&parent=${encodeURIComponent(parentHost)}&autoplay=${playing}`}
+            src={`https://player.twitch.tv/?video=${encodeURIComponent(source.videoId)}&parent=${encodeURIComponent(parentHost)}&parent=localhost&parent=127.0.0.1&autoplay=${playing}`}
+            referrerPolicy="strict-origin-when-cross-origin"
             allowFullScreen
             style={{ width: '100%', height: '100%', border: 'none' }}
           />
@@ -745,7 +822,9 @@ export const WebEmbedStage: React.FC<WebEmbedStageProps> = ({
           <iframe
             title="Dailymotion Player"
             src={`https://www.dailymotion.com/embed/video/${source.id}?autoplay=${playing ? 1 : 0}`}
+            referrerPolicy="strict-origin-when-cross-origin"
             allow="autoplay; fullscreen"
+            allowFullScreen
             style={{ width: '100%', height: '100%', border: 'none' }}
           />
         )}
@@ -754,6 +833,7 @@ export const WebEmbedStage: React.FC<WebEmbedStageProps> = ({
           <iframe
             title="SoundCloud Player"
             src={`https://w.soundcloud.com/player/?url=${encodeURIComponent(source.url)}&color=%23e5a93c&auto_play=${playing}`}
+            referrerPolicy="strict-origin-when-cross-origin"
             allow="autoplay"
             style={{ width: '100%', height: '100%', border: 'none' }}
           />

@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 /// (no URL bar, no browser tabs, and zero system/broken extension popups) when
 /// Chromium/Chrome/Brave/Edge is installed, falling back cleanly to the default system browser.
 pub fn open_screening_room_window(url: &str) {
-    if let Some(browser) = VirtualBrowserSession::find_browser_binary() {
+    if let Some(browser) = VirtualBrowserSession::find_gui_browser_binary() {
         let profile_dir = data_dir().join("app-window-profile");
         let _ = std::fs::create_dir_all(&profile_dir);
 

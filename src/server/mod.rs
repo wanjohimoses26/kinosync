@@ -77,6 +77,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/bookmarks", get(api_list_bookmarks).post(api_add_bookmark))
         .route("/api/bookmarks/{id}", delete(api_delete_bookmark))
         .route("/api/profile", get(api_get_profile).post(api_save_profile))
+        .route("/api/profiles", get(api_list_profiles))
+        .route("/api/profiles/{user_id}", delete(api_delete_profile))
         .route("/api/friends", get(api_list_friends).post(api_add_friend))
         .route("/api/friends/{owner}/{friend}", delete(api_remove_friend))
         .route("/api/qr", get(api_qr_svg))
@@ -766,21 +768,65 @@ async fn api_delete_bookmark(State(state): State<AppState>, Path(id): Path<i64>)
 }
 
 #[derive(Deserialize)]
-struct TokenQuery {
-    token: String,
+struct ProfileQuery {
+    token: Option<String>,
+    user_id: Option<String>,
+    host: Option<String>,
 }
 
 async fn api_get_profile(
     State(state): State<AppState>,
-    Query(q): Query<TokenQuery>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<ProfileQuery>,
 ) -> impl IntoResponse {
-    let prof = state.hub.db.get_profile_by_token(&q.token).ok().flatten();
+    let prof = if q.host.as_deref() == Some("1") && is_local_request(&headers, addr) {
+        state
+            .hub
+            .db
+            .get_profile_by_token("host_local")
+            .ok()
+            .flatten()
+    } else if let Some(ref uid) = q.user_id {
+        state.hub.db.get_profile_by_user_id(uid).ok().flatten()
+    } else if let Some(ref tok) = q.token {
+        state.hub.db.get_profile_by_token(tok).ok().flatten()
+    } else {
+        None
+    };
     Json(json!({ "profile": prof }))
+}
+
+async fn api_list_profiles(State(state): State<AppState>) -> impl IntoResponse {
+    let profiles = state.hub.db.list_recent_profiles(16).unwrap_or_default();
+    let list: Vec<Value> = profiles
+        .into_iter()
+        .map(|p| {
+            json!({
+                "user_id": p.user_id,
+                "display_name": p.display_name,
+                "avatar_color": p.avatar_color,
+                "avatar_data_url": p.avatar_data_url,
+                "status_text": p.status_text,
+                "is_host": p.token == "host_local",
+                "last_seen": p.last_seen
+            })
+        })
+        .collect();
+    Json(json!({ "profiles": list }))
+}
+
+async fn api_delete_profile(
+    State(state): State<AppState>,
+    Path(user_id): Path<String>,
+) -> impl IntoResponse {
+    let _ = state.hub.db.delete_profile_by_user_id(&user_id);
+    Json(json!({ "ok": true }))
 }
 
 #[derive(Deserialize)]
 struct SaveProfileReq {
-    token: String,
+    token: Option<String>,
     user_id: String,
     display_name: String,
     avatar_color: String,
@@ -790,21 +836,41 @@ struct SaveProfileReq {
 
 async fn api_save_profile(
     State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<SaveProfileReq>,
 ) -> impl IntoResponse {
     let now = Utc::now().timestamp();
+    let is_host = is_local_request(&headers, addr);
+    let tok = if is_host {
+        "host_local".to_string()
+    } else {
+        req.token
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| req.user_id.clone())
+    };
+    let clean_name: String = req.display_name.trim().chars().take(32).collect();
+    if clean_name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Display name cannot be empty" })),
+        )
+            .into_response();
+    }
     let prof = ProfileRecord {
-        token: req.token,
+        token: tok,
         user_id: req.user_id,
-        display_name: req.display_name.chars().take(32).collect(),
+        display_name: clean_name,
         avatar_color: req.avatar_color,
-        avatar_data_url: req.avatar_data_url.filter(|s| s.len() < 120_000),
+        avatar_data_url: req
+            .avatar_data_url
+            .filter(|s| s.starts_with("data:image/") && s.len() <= 120_000),
         status_text: req.status_text.unwrap_or_default().chars().take(60).collect(),
         created_at: now,
         last_seen: now,
     };
     let _ = state.hub.db.upsert_profile(&prof);
-    Json(json!({ "profile": prof }))
+    Json(json!({ "profile": prof })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1389,15 +1455,42 @@ async fn handle_ws_connection(
                 None
             };
             let prev_disconnected = r.disconnected_peers.remove(&user_id);
-            let carried_avatar = prev_disconnected.as_ref().and_then(|d| d.avatar_data_url.clone());
+            let saved_prof = state
+                .hub
+                .db
+                .get_profile_by_user_id(&user_id)
+                .ok()
+                .flatten();
+            let final_name = if display_name.starts_with("Viewer ") {
+                saved_prof
+                    .as_ref()
+                    .map(|p| p.display_name.clone())
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or_else(|| display_name.clone())
+            } else {
+                display_name.clone()
+            };
+            let final_color = saved_prof
+                .as_ref()
+                .map(|p| p.avatar_color.clone())
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| avatar_color.clone());
+            let carried_avatar = prev_disconnected
+                .as_ref()
+                .and_then(|d| d.avatar_data_url.clone())
+                .or_else(|| saved_prof.as_ref().and_then(|p| p.avatar_data_url.clone()));
+            let final_status = saved_prof
+                .as_ref()
+                .map(|p| p.status_text.clone())
+                .unwrap_or_default();
             r.participants.insert(
                 user_id.clone(),
                 Participant {
                     user_id: user_id.clone(),
-                    display_name: display_name.clone(),
-                    avatar_color: avatar_color.clone(),
+                    display_name: final_name.clone(),
+                    avatar_color: final_color,
                     avatar_data_url: carried_avatar,
-                    status_text: String::new(),
+                    status_text: final_status,
                     role,
                     seat_index: seat,
                     mic_muted: true,
@@ -2056,6 +2149,28 @@ async fn handle_client_event(
                 if let Some(v) = val.get("ready_for_countdown").and_then(|v| v.as_bool()) {
                     p.ready_for_countdown = v;
                 }
+                // Persist profile automatically whenever a user updates their name, avatar, color, or status
+                let touched_profile = val.get("display_name").is_some()
+                    || val.get("avatar_color").is_some()
+                    || val.get("avatar_data_url").is_some()
+                    || val.get("status_text").is_some();
+                if touched_profile && !p.display_name.starts_with("Viewer ") {
+                    let now_ts = Utc::now().timestamp();
+                    let _ = state.hub.db.upsert_profile(&ProfileRecord {
+                        token: if is_local {
+                            "host_local".to_string()
+                        } else {
+                            p.user_id.clone()
+                        },
+                        user_id: p.user_id.clone(),
+                        display_name: p.display_name.clone(),
+                        avatar_color: p.avatar_color.clone(),
+                        avatar_data_url: p.avatar_data_url.clone(),
+                        status_text: p.status_text.clone(),
+                        created_at: now_ts,
+                        last_seen: now_ts,
+                    });
+                }
             }
             r.broadcast_snapshot();
         }
@@ -2560,7 +2675,7 @@ async fn static_handler(uri: Uri, headers: HeaderMap) -> Response {
                             .header(header::VARY, "Accept-Encoding")
                             .header(header::CACHE_CONTROL, cache)
                             .header("X-Content-Type-Options", HeaderValue::from_static("nosniff"))
-                            .header("Referrer-Policy", HeaderValue::from_static("no-referrer"))
+                            .header("Referrer-Policy", HeaderValue::from_static("strict-origin-when-cross-origin"))
                             .body(axum::body::Body::from(gz))
                             .unwrap();
                     }
@@ -2572,7 +2687,7 @@ async fn static_handler(uri: Uri, headers: HeaderMap) -> Response {
                 .header(header::CONTENT_TYPE, mime.as_ref())
                 .header(header::CACHE_CONTROL, cache)
                 .header("X-Content-Type-Options", HeaderValue::from_static("nosniff"))
-                .header("Referrer-Policy", HeaderValue::from_static("no-referrer"))
+                .header("Referrer-Policy", HeaderValue::from_static("strict-origin-when-cross-origin"))
                 .body(axum::body::Body::from(raw_bytes))
                 .unwrap()
         }

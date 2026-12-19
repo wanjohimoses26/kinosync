@@ -90,6 +90,11 @@ impl VirtualBrowserSession {
         if let Some(portable) = Self::find_portable_binary() {
             return Some(portable);
         }
+        Self::find_gui_browser_binary()
+    }
+
+    /// Finds a full graphical desktop browser (never headless-shell) for opening the app window.
+    pub fn find_gui_browser_binary() -> Option<PathBuf> {
 
         let candidates: &[&str] = if cfg!(target_os = "windows") {
             &[

@@ -701,10 +701,18 @@ impl VaultDb {
 
     pub fn upsert_profile(&self, profile: &ProfileRecord) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        // If this profile claims the "host_local" slot, reassign any older host_local row to its own user_id first
+        if profile.token == "host_local" {
+            let _ = conn.execute(
+                "UPDATE profiles SET token = user_id WHERE token = 'host_local' AND user_id != ?1",
+                params![profile.user_id],
+            );
+        }
         conn.execute(
             "INSERT INTO profiles (token, user_id, display_name, avatar_color, avatar_data_url, status_text, created_at, last_seen)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
-             ON CONFLICT(token) DO UPDATE SET
+             ON CONFLICT(user_id) DO UPDATE SET
+               token=CASE WHEN excluded.token = 'host_local' THEN 'host_local' ELSE profiles.token END,
                display_name=excluded.display_name,
                avatar_color=excluded.avatar_color,
                avatar_data_url=excluded.avatar_data_url,
@@ -746,6 +754,64 @@ impl VaultDb {
         )
         .optional()
         .map_err(|e| e.to_string())
+    }
+
+    pub fn get_profile_by_user_id(&self, user_id: &str) -> Result<Option<ProfileRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT token, user_id, display_name, avatar_color, avatar_data_url, status_text, created_at, last_seen
+             FROM profiles WHERE user_id = ?1",
+            params![user_id],
+            |r| {
+                Ok(ProfileRecord {
+                    token: r.get(0)?,
+                    user_id: r.get(1)?,
+                    display_name: r.get(2)?,
+                    avatar_color: r.get(3)?,
+                    avatar_data_url: r.get(4)?,
+                    status_text: r.get(5)?,
+                    created_at: r.get(6)?,
+                    last_seen: r.get(7)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn list_recent_profiles(&self, limit: i64) -> Result<Vec<ProfileRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT token, user_id, display_name, avatar_color, avatar_data_url, status_text, created_at, last_seen
+                 FROM profiles
+                 WHERE trim(display_name) != '' AND display_name NOT LIKE 'Viewer %'
+                 ORDER BY last_seen DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 30)], |r| {
+                Ok(ProfileRecord {
+                    token: r.get(0)?,
+                    user_id: r.get(1)?,
+                    display_name: r.get(2)?,
+                    avatar_color: r.get(3)?,
+                    avatar_data_url: r.get(4)?,
+                    status_text: r.get(5)?,
+                    created_at: r.get(6)?,
+                    last_seen: r.get(7)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn delete_profile_by_user_id(&self, user_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM profiles WHERE user_id = ?1", params![user_id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn add_friend(

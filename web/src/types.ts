@@ -61,6 +61,16 @@ export interface DisconnectedPeer {
   disconnected_at_ms: number;
 }
 
+export interface SavedProfile {
+  user_id: string;
+  display_name: string;
+  avatar_color: string;
+  avatar_data_url?: string | null;
+  status_text?: string;
+  is_host?: boolean;
+  last_seen?: number;
+}
+
 export interface FileMatchSummary {
   status: 'idle' | 'waiting' | 'exact_match' | 'compatible_duration' | 'duration_mismatch';
   message: string;

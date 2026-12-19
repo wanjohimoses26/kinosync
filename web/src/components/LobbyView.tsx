@@ -20,6 +20,7 @@ import {
 import {
   formatTimecode,
   RoomPublicSummary,
+  SavedProfile,
   ServerStatus,
   WatchHistoryEntry,
 } from '../types';
@@ -58,7 +59,11 @@ interface LobbyViewProps {
   profileName: string;
   profileColor: string;
   profileAvatarUrl: string;
-  onUpdateProfile: (name: string, color: string, avatarUrl?: string) => void;
+  savedProfiles: SavedProfile[];
+  currentUserId: string;
+  onUpdateProfile: (name: string, color: string, avatarUrl?: string, statusText?: string) => void;
+  onRestoreProfile: (prof: SavedProfile) => void;
+  onForgetProfile: (userId: string) => void;
   onEnterRoom: (slug: string, password?: string) => void;
   onRefreshStatus: () => void;
 }
@@ -82,7 +87,11 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
   profileName,
   profileColor,
   profileAvatarUrl,
+  savedProfiles,
+  currentUserId,
   onUpdateProfile,
+  onRestoreProfile,
+  onForgetProfile,
   onEnterRoom,
   onRefreshStatus,
 }) => {
@@ -515,6 +524,73 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
               <div style={{ fontWeight: 600, fontSize: 14 }}>Your Profile &amp; Avatar</div>
               <UserAvatar name={profileName} color={profileColor} avatarUrl={profileAvatarUrl} size={26} />
             </div>
+            {savedProfiles.filter((p) => p.user_id !== currentUserId).length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                  Returning watchmate? Tap your saved profile to restore:
+                </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                  {savedProfiles
+                    .filter((p) => p.user_id !== currentUserId)
+                    .slice(0, 6)
+                    .map((sp) => (
+                      <div
+                        key={sp.user_id}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 5,
+                          padding: '3px 7px 3px 4px',
+                          borderRadius: 99,
+                          background: 'var(--bg-card)',
+                          border: '1px solid var(--border-subtle)',
+                        }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => onRestoreProfile(sp)}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 6,
+                            background: 'transparent',
+                            border: 'none',
+                            color: 'var(--text-primary)',
+                            fontSize: 12,
+                            cursor: 'pointer',
+                            padding: 0,
+                          }}
+                          title={`Switch to ${sp.display_name}`}
+                        >
+                          <UserAvatar
+                            name={sp.display_name}
+                            color={sp.avatar_color}
+                            avatarUrl={sp.avatar_data_url}
+                            size={20}
+                          />
+                          <span>{sp.display_name}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onForgetProfile(sp.user_id)}
+                          style={{
+                            background: 'transparent',
+                            border: 'none',
+                            color: 'var(--text-muted)',
+                            cursor: 'pointer',
+                            padding: '0 2px',
+                            fontSize: 12,
+                            lineHeight: 1,
+                          }}
+                          title={`Forget ${sp.display_name}`}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    ))}
+                </div>
+              </div>
+            )}
             <input
               className="input"
               value={profileName}
@@ -529,8 +605,14 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
               avatarUrl={profileAvatarUrl}
               color={profileColor}
               compact
-              onAvatarChange={(url) => onUpdateProfile(profileName, profileColor, url)}
-              onColorChange={(sw) => onUpdateProfile(profileName, sw, profileAvatarUrl)}
+              onAvatarChange={(url) => {
+                localStorage.setItem('kinosync_name_set', '1');
+                onUpdateProfile(profileName, profileColor, url);
+              }}
+              onColorChange={(sw) => {
+                localStorage.setItem('kinosync_name_set', '1');
+                onUpdateProfile(profileName, sw, profileAvatarUrl);
+              }}
             />
           </div>
 
