@@ -154,6 +154,17 @@ export const RoomView: React.FC<RoomViewProps> = ({
   const [controlsVisible, setControlsVisible] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [isStackedLayout, setIsStackedLayout] = useState(() =>
+    typeof window !== 'undefined'
+      ? window.matchMedia('(max-width: 860px), (orientation: portrait) and (max-width: 1024px)').matches
+      : false
+  );
+  const [mobileStagePct, setMobileStagePct] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('kinosync_mobile_split_pct'));
+    return Number.isFinite(saved) && saved >= 28 && saved <= 86 ? saved : 58;
+  });
+  const [draggingSplit, setDraggingSplit] = useState(false);
+  const roomBodyRef = useRef<HTMLDivElement | null>(null);
   const [stageLayout, setStageLayout] = useState<'cinema' | 'couch'>('cinema');
   const [houseLights, setHouseLights] = useState(true);
   const [telestratorOn, setTelestratorOn] = useState(false);
@@ -1014,8 +1025,51 @@ export const RoomView: React.FC<RoomViewProps> = ({
   useEffect(() => {
     const onFs = () => setIsFullscreen(!!document.fullscreenElement);
     document.addEventListener('fullscreenchange', onFs);
-    return () => document.removeEventListener('fullscreenchange', onFs);
+    const mq = window.matchMedia('(max-width: 860px), (orientation: portrait) and (max-width: 1024px)');
+    const onMq = () => setIsStackedLayout(mq.matches);
+    onMq();
+    mq.addEventListener?.('change', onMq);
+    window.addEventListener('resize', onMq);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFs);
+      mq.removeEventListener?.('change', onMq);
+      window.removeEventListener('resize', onMq);
+    };
   }, []);
+
+  const updateMobileSplit = useCallback((pct: number) => {
+    const clamped = Math.max(28, Math.min(86, Math.round(pct)));
+    setMobileStagePct(clamped);
+    try {
+      localStorage.setItem('kinosync_mobile_split_pct', String(clamped));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleSplitPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement)?.closest('button')) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDraggingSplit(true);
+  };
+
+  const handleSplitPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!draggingSplit || !roomBodyRef.current) return;
+    const rect = roomBodyRef.current.getBoundingClientRect();
+    if (rect.height <= 0) return;
+    const pct = ((e.clientY - rect.top) / rect.height) * 100;
+    updateMobileSplit(pct);
+  };
+
+  const handleSplitPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!draggingSplit) return;
+    setDraggingSplit(false);
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+  };
 
   // Subtitle cues computation
   const parsedCues = useMemo(() => parseWebVttCues(room?.media.subtitle_vtt), [room?.media.subtitle_vtt]);
@@ -1391,8 +1445,17 @@ export const RoomView: React.FC<RoomViewProps> = ({
       )}
 
       {/* Main Workspace */}
-      <div className="room-body">
-        <div className="stage-column">
+      <div ref={roomBodyRef} className={`room-body ${draggingSplit ? 'dragging-split' : ''}`}>
+        <div
+          className="stage-column"
+          style={
+            isStackedLayout
+              ? sidebarOpen
+                ? { height: `${mobileStagePct}%`, flex: '0 0 auto' }
+                : { height: '100%', flex: '1 1 100%' }
+              : undefined
+          }
+        >
           {/* Resume Saved Checkpoint Banner */}
           {resumeBanner && (
             <div
@@ -2342,6 +2405,41 @@ export const RoomView: React.FC<RoomViewProps> = ({
             />
           )}
         </div>
+
+        {/* Draggable Adjustable Split Handle on Mobile / Portrait Tablets */}
+        {isStackedLayout && sidebarOpen && (
+          <div
+            className={`mobile-split-handle ${draggingSplit ? 'active' : ''}`}
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="Drag to resize video and chat height"
+            onPointerDown={handleSplitPointerDown}
+            onPointerMove={handleSplitPointerMove}
+            onPointerUp={handleSplitPointerUp}
+            onPointerCancel={handleSplitPointerUp}
+          >
+            <span className="mobile-split-hint">Drag to resize</span>
+            <span className="mobile-split-pill" />
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+              <button
+                type="button"
+                className="mobile-split-btn"
+                onClick={() => updateMobileSplit(mobileStagePct >= 70 ? 54 : 76)}
+                title={mobileStagePct >= 70 ? 'Balanced split' : 'Make video larger'}
+              >
+                {mobileStagePct >= 70 ? '50/50' : 'Bigger Video'}
+              </button>
+              <button
+                type="button"
+                className="mobile-split-btn"
+                onClick={() => setSidebarOpen(false)}
+                title="Hide chat for full-height video"
+              >
+                Full
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Collapsible Social / Queue / People / Soundboard Drawer */}
         {sidebarOpen && (

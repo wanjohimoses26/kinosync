@@ -2,6 +2,13 @@
 
 All notable changes to KinoSync are documented here. Notes for the next release go under `## [Unreleased]
 
+## [1.1.2] - 2026-12-19
+
+### Automatic Restricted YouTube Unlock, Draggable Mobile Split Handle & Custom Cinema App Icon
+- **Fixed Restricted YouTube Video Errors (Error 101 / 150 / 152 / 153):** Whenever a YouTube video (such as official Vevo music videos or studio trailers) blocks standard embedding, KinoSync now automatically resolves and streams it through a built-in byte-range synced video proxy (`/api/youtube/resolve` & `/api/youtube/stream/{id}`) — auto-provisioning standalone `yt-dlp` on first use if needed so restricted videos play seamlessly in sync for both host and remote guests with zero error popups.
+- **Draggable Adjustable Split on Mobile & Portrait Tablets:** Added a touch-friendly drag divider bar between the video stage and chat/sidebar so mobile viewers can freely slide YouTube and movies from `28%` up to `86%` screen height (saved automatically), plus 1-tap **Bigger Video / 50/50** and **Full** (100% full-height video) buttons. Also fixed closing the sidebar on mobile so the stage expands to `100%` height instead of staying stuck at half-screen.
+- **Custom KinoSync Cinema App Icon (No More Gear Icon):** Added crisp supersampled PNG + SVG KinoSync cinema icons (`128px`, `192px`, `256px`, `512px`) to `manifest.json`, `index.html`, and Linux desktop launchers (`hicolor` PNG/SVG + `pixmaps` + absolute `Icon=` path + matching `StartupWMClass=KinoSyncRoom` + icon cache refresh).
+
 ## [1.1.1] - 2026-12-19
 
 ### Fixed YouTube & Embeds on PCs, Realistic Theater Applause & Remembered Profiles Across Rejoins
@@ -22,6 +29,13 @@ All notable changes to KinoSync are documented here. Notes for the next release 
 A line `min_version: X.Y.Z` or `critical: true` inside a release's notes makes the app show a stronger update prompt (those lines are hidden from users).
 
 ## [Unreleased]
+
+## [1.1.2] - 2026-12-19
+
+### Automatic Restricted YouTube Unlock, Draggable Mobile Split Handle & Custom Cinema App Icon
+- **Fixed Restricted YouTube Video Errors (Error 101 / 150 / 152 / 153):** Whenever a YouTube video (such as official Vevo music videos or studio trailers) blocks standard embedding, KinoSync now automatically resolves and streams it through a built-in byte-range synced video proxy (`/api/youtube/resolve` & `/api/youtube/stream/{id}`) — auto-provisioning standalone `yt-dlp` on first use if needed so restricted videos play seamlessly in sync for both host and remote guests with zero error popups.
+- **Draggable Adjustable Split on Mobile & Portrait Tablets:** Added a touch-friendly drag divider bar between the video stage and chat/sidebar so mobile viewers can freely slide YouTube and movies from `28%` up to `86%` screen height (saved automatically), plus 1-tap **Bigger Video / 50/50** and **Full** (100% full-height video) buttons. Also fixed closing the sidebar on mobile so the stage expands to `100%` height instead of staying stuck at half-screen.
+- **Custom KinoSync Cinema App Icon (No More Gear Icon):** Added crisp supersampled PNG + SVG KinoSync cinema icons (`128px`, `192px`, `256px`, `512px`) to `manifest.json`, `index.html`, and Linux desktop launchers (`hicolor` PNG/SVG + `pixmaps` + absolute `Icon=` path + matching `StartupWMClass=KinoSyncRoom` + icon cache refresh).
 
 ## [1.1.1] - 2026-12-19
 

@@ -2,6 +2,7 @@ pub mod media_helper;
 pub mod security;
 pub mod sync_engine;
 pub mod virtual_browser;
+pub mod yt_stream;
 
 use crate::config::{
     current_rss_mb, discover_lan_ip, movies_library_dir, AppConfig, ShareMode, APP_NAME,
@@ -91,6 +92,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/movies-folder", get(api_list_movies_folder))
         .route("/api/movies-folder/open", post(api_open_movies_folder))
         .route("/api/youtube/search", get(api_youtube_search))
+        .route("/api/youtube/resolve", get(api_youtube_resolve))
+        .route("/api/youtube/stream/{id}", get(api_youtube_stream))
         .route("/api/update/check", get(api_update_check))
         .route("/api/update/apply", post(api_update_apply))
         .route("/api/shutdown", post(api_shutdown))
@@ -1234,6 +1237,39 @@ async fn api_youtube_search(Query(query): Query<YouTubeSearchQuery>) -> impl Int
     }
 
     Json(json!({ "query": q, "results": results, "error": last_err })).into_response()
+}
+
+#[derive(Deserialize)]
+struct YouTubeResolveQuery {
+    id: String,
+}
+
+async fn api_youtube_resolve(Query(q): Query<YouTubeResolveQuery>) -> impl IntoResponse {
+    let vid = q.id.trim();
+    match yt_stream::resolve_youtube_stream(vid).await {
+        Ok(entry) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "video_id": vid,
+                "title": entry.title,
+                "stream_url": format!("/api/youtube/stream/{vid}")
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_youtube_stream(
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    yt_stream::proxy_youtube_stream(id.trim(), &headers).await
 }
 
 async fn api_update_check() -> impl IntoResponse {

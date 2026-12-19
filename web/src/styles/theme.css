@@ -836,32 +836,90 @@ button {
   }
 }
 
+/* Draggable Mobile / Portrait Split Handle */
+.dragging-split,
+.dragging-split * {
+  user-select: none !important;
+}
+.dragging-split iframe {
+  pointer-events: none !important;
+}
+.mobile-split-handle {
+  height: 28px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 10px;
+  background: #14161c;
+  border-top: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+  cursor: row-resize;
+  touch-action: none;
+  user-select: none;
+  z-index: 22;
+}
+.mobile-split-handle.active {
+  background: #1c202a;
+  border-color: rgba(255, 255, 255, 0.28);
+}
+.mobile-split-pill {
+  width: 44px;
+  height: 4px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.34);
+  transition: background 0.15s, width 0.15s;
+}
+.mobile-split-handle.active .mobile-split-pill {
+  width: 58px;
+  background: #f4f4f6;
+}
+.mobile-split-hint {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  letter-spacing: 0.02em;
+}
+.mobile-split-btn {
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--border-subtle);
+  cursor: pointer;
+}
+.mobile-split-btn:hover {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.12);
+}
+
 @media (max-width: 860px), (orientation: portrait) and (max-width: 1024px) {
   .room-body {
     flex-direction: column;
   }
   .stage-column {
     flex: 0 0 auto;
-    height: 52%;
-    min-height: 230px;
+    height: 58%;
+    min-height: 160px;
   }
   .social-sidebar {
     width: 100% !important;
-    flex: 1 1 48%;
-    min-height: 180px;
+    flex: 1 1 0%;
+    min-height: 96px;
     border-left: none;
-    border-top: 1px solid var(--border-subtle);
+    border-top: none;
   }
   .stage-viewport.layout-couch {
     grid-template-columns: 1fr;
   }
   .seats-dock {
-    padding: 6px 10px;
-    gap: 7px;
+    padding: 5px 8px;
+    gap: 6px;
   }
   .seat-tile {
-    width: 106px;
-    height: 60px;
+    width: 96px;
+    height: 54px;
   }
   .theater-empty-stage {
     padding: 18px 14px;
@@ -886,11 +944,11 @@ button {
     gap: 6px;
   }
   .stage-column {
-    height: 46%;
-    min-height: 215px;
+    min-height: 160px;
   }
   .social-sidebar {
-    flex: 1 1 54%;
+    flex: 1 1 0%;
+    min-height: 88px;
   }
   /* Prevent iOS Safari zoom on input focus */
   .input {

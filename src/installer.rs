@@ -3,6 +3,8 @@ use std::fs;
 use std::path::PathBuf;
 
 const ICON_SVG: &str = include_str!("../assets/kinosync.svg");
+const ICON_PNG_256: &[u8] = include_bytes!("../assets/kinosync-256.png");
+const ICON_PNG_128: &[u8] = include_bytes!("../assets/kinosync-128.png");
 
 pub fn install_shortcuts(include_desktop_entry: bool) -> Result<Vec<String>, String> {
     let exe = std::env::current_exe().map_err(|e| format!("Cannot resolve binary path: {e}"))?;
@@ -34,21 +36,50 @@ pub fn install_shortcuts(include_desktop_entry: bool) -> Result<Vec<String>, Str
         }
 
         if include_desktop_entry && cfg!(target_os = "linux") {
-            let icon_dir = home.join(".local/share/icons/hicolor/scalable/apps");
+            let icon_svg_dir = home.join(".local/share/icons/hicolor/scalable/apps");
+            let icon_256_dir = home.join(".local/share/icons/hicolor/256x256/apps");
+            let icon_128_dir = home.join(".local/share/icons/hicolor/128x128/apps");
+            let pixmaps_dir = home.join(".local/share/pixmaps");
             let app_dir = home.join(".local/share/applications");
-            fs::create_dir_all(&icon_dir).ok();
+            fs::create_dir_all(&icon_svg_dir).ok();
+            fs::create_dir_all(&icon_256_dir).ok();
+            fs::create_dir_all(&icon_128_dir).ok();
+            fs::create_dir_all(&pixmaps_dir).ok();
             fs::create_dir_all(&app_dir).ok();
-            let icon_path = icon_dir.join("kinosync.svg");
-            fs::write(&icon_path, ICON_SVG).ok();
+
+            let icon_svg_path = icon_svg_dir.join("kinosync.svg");
+            let icon_256_path = icon_256_dir.join("kinosync.png");
+            let icon_128_path = icon_128_dir.join("kinosync.png");
+            let pixmap_path = pixmaps_dir.join("kinosync.png");
+            fs::write(&icon_svg_path, ICON_SVG).ok();
+            fs::write(&icon_256_path, ICON_PNG_256).ok();
+            fs::write(&icon_128_path, ICON_PNG_128).ok();
+            fs::write(&pixmap_path, ICON_PNG_256).ok();
 
             let desktop_path = app_dir.join("kinosync.desktop");
             let desktop_body = format!(
-                "[Desktop Entry]\nType=Application\nName=KinoSync\nComment=Virtual Screening Room, Watch Party & Local Movie Sync\nExec={}\nIcon=kinosync\nTerminal=false\nCategories=AudioVideo;Video;Network;\nStartupWMClass=kinosync\n",
-                installed_bin.display()
+                "[Desktop Entry]\nVersion=1.0\nType=Application\nName=KinoSync\nGenericName=Watch Party & Virtual Cinema\nComment=Virtual Screening Room, Watch Party & Local Movie Sync\nExec={}\nIcon={}\nTerminal=false\nCategories=AudioVideo;Video;Network;\nStartupNotify=true\nStartupWMClass=KinoSyncRoom\n",
+                installed_bin.display(),
+                icon_256_path.display()
             );
             fs::write(&desktop_path, desktop_body)
                 .map_err(|e| format!("Failed writing desktop entry: {e}"))?;
+
+            // Refresh icon and desktop entry caches if available on the system
+            let hicolor_dir = home.join(".local/share/icons/hicolor");
+            let _ = std::process::Command::new("gtk-update-icon-cache")
+                .args(["-f", "-t", &hicolor_dir.to_string_lossy()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let _ = std::process::Command::new("update-desktop-database")
+                .arg(&app_dir)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+
             report.push(format!("App launcher installed: {}", desktop_path.display()));
+            report.push(format!("App icon installed: {}", icon_256_path.display()));
         }
     }
 
@@ -77,6 +108,9 @@ pub fn uninstall_shortcuts() -> Result<Vec<String>, String> {
                 home.join(".local/bin/watchparty"),
                 home.join(".local/share/applications/kinosync.desktop"),
                 home.join(".local/share/icons/hicolor/scalable/apps/kinosync.svg"),
+                home.join(".local/share/icons/hicolor/256x256/apps/kinosync.png"),
+                home.join(".local/share/icons/hicolor/128x128/apps/kinosync.png"),
+                home.join(".local/share/pixmaps/kinosync.png"),
             ] {
                 if p.exists() || p.symlink_metadata().is_ok() {
                     if fs::remove_file(&p).is_ok() {

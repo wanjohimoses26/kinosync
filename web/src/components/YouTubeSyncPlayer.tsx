@@ -459,9 +459,13 @@ export const WebEmbedStage: React.FC<WebEmbedStageProps> = ({
   const [browseQuery, setBrowseQuery] = useState('');
   const [embedError, setEmbedError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
+  // Seamless automatic direct-stream fallback whenever a YouTube video blocks embedding (Error 101/150/152/153)!
+  const [directStreamUrl, setDirectStreamUrl] = useState<string | null>(null);
+  const [resolvingDirect, setResolvingDirect] = useState(false);
 
   const ytIframeRef = useRef<HTMLIFrameElement | null>(null);
   const ytPlayerRef = useRef<YTPlayer | null>(null);
+  const directVideoRef = useRef<HTMLVideoElement | null>(null);
   // Monotonic suppression deadline & authoritative desired playback state — eliminates echo loops & self-play!
   const suppressUntilRef = useRef<number>(0);
   const desiredPlayingRef = useRef<boolean>(playing);
@@ -481,11 +485,36 @@ export const WebEmbedStage: React.FC<WebEmbedStageProps> = ({
     }
   };
 
+  const unlockRestrictedVideo = useCallback(async (videoId: string, errCode: number) => {
+    setResolvingDirect(true);
+    setEmbedError(null);
+    try {
+      const res = await fetch(`/api/youtube/resolve?id=${encodeURIComponent(videoId)}`);
+      const d = await res.json();
+      if (res.ok && d.ok && typeof d.stream_url === 'string') {
+        setDirectStreamUrl(d.stream_url);
+        setEmbedError(null);
+        return;
+      }
+      setEmbedError(
+        d.error ||
+          (errCode === 101 || errCode === 150
+            ? 'This video has strict playback restrictions. Click Watch in Shared Browser to play it together.'
+            : `YouTube couldn’t play this video (code ${errCode}). Try Reload or Watch in Shared Browser.`)
+      );
+    } catch {
+      setEmbedError('Could not unlock this restricted video automatically. Try Watch in Shared Browser.');
+    } finally {
+      setResolvingDirect(false);
+    }
+  }, []);
+
   // True Bidirectional YouTube IFrame API Sync attached to a real referrer-safe <iframe>!
-  // This ensures Referrer-Policy: strict-origin-when-cross-origin (preventing YouTube Error 153 on PCs)
-  // AND guarantees the video still plays even if youtube.com/iframe_api is slow to load.
+  // If any video triggers a restriction error (101/150/152/153), automatically unlocks direct MP4 streaming!
   useEffect(() => {
     setEmbedError(null);
+    setDirectStreamUrl(null);
+    setResolvingDirect(false);
     if (source.kind !== 'youtube') return;
     let cancelled = false;
     let pollId: number | null = null;
@@ -519,17 +548,12 @@ export const WebEmbedStage: React.FC<WebEmbedStageProps> = ({
           onError: (ev) => {
             if (cancelled) return;
             const code = Number(ev.data || 0);
-            if (code === 101 || code === 150) {
-              setEmbedError(
-                'The uploader disabled embedded playback for this video. You can still watch it together in Shared Browser or pick another video.'
-              );
-            } else if (code === 100) {
-              setEmbedError('This YouTube video is private or no longer available.');
-            } else {
-              setEmbedError(
-                `YouTube player couldn’t start this video (code ${code}). Try Reload or open it in Shared Browser.`
-              );
+            if (code === 100) {
+              setEmbedError('This YouTube video is private or was deleted.');
+              return;
             }
+            // Automatically unlock embed-restricted videos (101 / 150 / 152 / 153 / 5) with ZERO user friction!
+            void unlockRestrictedVideo(source.id, code);
           },
           onStateChange: (ev) => {
             if (cancelled) return;
@@ -603,9 +627,32 @@ export const WebEmbedStage: React.FC<WebEmbedStageProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [source.kind === 'youtube' ? source.id : '', reloadNonce]);
 
-  // Apply ONLY remote (or initial) authoritative Play / Pause / Seek / Rate changes — NEVER re-run on NTP ping!
+  // Apply ONLY remote (or initial) authoritative Play / Pause / Seek / Rate changes — supports BOTH YouTube iframe AND Direct Cinema Fallback <video>!
   useEffect(() => {
     desiredPlayingRef.current = playing;
+
+    if (directStreamUrl && directVideoRef.current) {
+      const v = directVideoRef.current;
+      const estimatedNow = Date.now() + serverOffsetRef.current;
+      const elapsed = playing ? Math.max(0, (estimatedNow - stateUpdatedAtMs) / 1000) : 0;
+      const target = Math.max(0, positionSec + elapsed * playbackRate);
+      suppressFor(1100);
+      if (Math.abs(target - v.currentTime) > 1.0 && Number.isFinite(target)) {
+        try {
+          v.currentTime = target;
+        } catch {
+          // ignore before metadata
+        }
+      }
+      v.playbackRate = playbackRate;
+      if (playing && v.paused) {
+        v.play().catch(() => {});
+      } else if (!playing && !v.paused) {
+        v.pause();
+      }
+      return;
+    }
+
     const p = ytPlayerRef.current;
     if (source.kind !== 'youtube' || !p || typeof p.getCurrentTime !== 'function') return;
 
@@ -642,7 +689,7 @@ export const WebEmbedStage: React.FC<WebEmbedStageProps> = ({
         }, 350);
       }
     }
-  }, [source.kind, playing, positionSec, playbackRate, stateUpdatedAtMs, remoteSyncNonce]);
+  }, [source.kind, directStreamUrl, playing, positionSec, playbackRate, stateUpdatedAtMs, remoteSyncNonce]);
 
   const parentHost = window.location.hostname || 'localhost';
 
@@ -717,7 +764,7 @@ export const WebEmbedStage: React.FC<WebEmbedStageProps> = ({
       </form>
 
       <div style={{ flex: 1, minHeight: 0, position: 'relative' }}>
-        {source.kind === 'youtube' && (
+        {source.kind === 'youtube' && !directStreamUrl && (
           <iframe
             key={`${source.id}-${reloadNonce}`}
             ref={ytIframeRef}
@@ -732,13 +779,80 @@ export const WebEmbedStage: React.FC<WebEmbedStageProps> = ({
               height: '100%',
               border: 'none',
               display: 'block',
-              visibility: browseOpen ? 'hidden' : 'visible',
-              pointerEvents: browseOpen ? 'none' : 'auto',
+              visibility: browseOpen || resolvingDirect ? 'hidden' : 'visible',
+              pointerEvents: browseOpen || resolvingDirect ? 'none' : 'auto',
             }}
           />
         )}
 
-        {embedError && !browseOpen && (
+        {source.kind === 'youtube' && directStreamUrl && (
+          <video
+            ref={directVideoRef}
+            src={directStreamUrl}
+            controls
+            playsInline
+            autoPlay={playing}
+            style={{
+              width: '100%',
+              height: '100%',
+              background: '#000',
+              objectFit: 'contain',
+              display: browseOpen ? 'none' : 'block',
+            }}
+            onLoadedMetadata={(e) => {
+              const v = e.currentTarget;
+              if (positionSec > 1 && Number.isFinite(v.duration) && positionSec < v.duration) {
+                suppressFor(1000);
+                v.currentTime = positionSec;
+              }
+              if (desiredPlayingRef.current) v.play().catch(() => {});
+            }}
+            onTimeUpdate={(e) => {
+              const v = e.currentTarget;
+              onTimeUpdateRef.current(v.currentTime, Number.isFinite(v.duration) ? v.duration : 0);
+            }}
+            onPlay={(e) => {
+              if (Date.now() < suppressUntilRef.current) return;
+              desiredPlayingRef.current = true;
+              suppressFor(700);
+              onSyncEmitRef.current('play', e.currentTarget.currentTime, e.currentTarget.duration || 0);
+            }}
+            onPause={(e) => {
+              if (Date.now() < suppressUntilRef.current) return;
+              desiredPlayingRef.current = false;
+              suppressFor(700);
+              onSyncEmitRef.current('pause', e.currentTarget.currentTime, e.currentTarget.duration || 0);
+            }}
+            onSeeked={(e) => {
+              if (Date.now() < suppressUntilRef.current) return;
+              suppressFor(700);
+              onSyncEmitRef.current('seek', e.currentTarget.currentTime, e.currentTarget.duration || 0);
+            }}
+          />
+        )}
+
+        {resolvingDirect && !browseOpen && (
+          <div
+            style={{
+              position: 'absolute',
+              inset: 0,
+              zIndex: 21,
+              background: 'rgba(11, 12, 16, 0.94)',
+              display: 'grid',
+              placeItems: 'center',
+              padding: 24,
+            }}
+          >
+            <div className="card" style={{ maxWidth: 400, textAlign: 'center', display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div style={{ fontWeight: 650, fontSize: 15 }}>Unlocking Restricted YouTube Video…</div>
+              <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+                This video restricts standard embeds, so KinoSync is automatically loading a direct synced stream for everyone.
+              </div>
+            </div>
+          </div>
+        )}
+
+        {embedError && !resolvingDirect && !browseOpen && (
           <div
             style={{
               position: 'absolute',
