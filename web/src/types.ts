@@ -1,5 +1,13 @@
 export type RoomRole = 'host' | 'mod' | 'member';
 
+export type MediaSourceKind = 'local_file' | 'direct_url' | 'host_stream' | 'downloaded_local';
+
+export type ActiveApp = 'twin_play' | 'web_player' | 'screen_share';
+
+export type TheaterScene = 'cinema' | 'lounge' | 'void';
+
+export type StreamQualityProfile = 'native' | 'high' | 'smooth' | 'saver';
+
 export interface LocalFileInfo {
   file_name: string;
   size_bytes: number;
@@ -7,6 +15,7 @@ export interface LocalFileInfo {
   duration_sec: number;
   has_audio: boolean;
   audio_warning?: string | null;
+  source_kind?: MediaSourceKind;
 }
 
 export interface SubtitleTrackInfo {
@@ -23,7 +32,9 @@ export interface HostMediaEntry {
   file_hash: string;
   duration_sec: number;
   audio_codec: string;
+  video_codec?: string;
   needs_audio_remux: boolean;
+  needs_video_transcode?: boolean;
   subtitle_tracks: SubtitleTrackInfo[];
   mime_type: string;
 }
@@ -32,7 +43,7 @@ export interface Participant {
   user_id: string;
   display_name: string;
   avatar_color: string;
-  avatar_data_url?: string | null;
+  avatar_rev?: string | null;
   status_text: string;
   role: RoomRole;
   seat_index: number | null;
@@ -41,7 +52,6 @@ export interface Participant {
   deafened: boolean;
   screen_sharing: boolean;
   is_buffering: boolean;
-  ready_for_countdown: boolean;
   rtt_ms: number;
   local_file: LocalFileInfo | null;
 }
@@ -57,7 +67,8 @@ export interface DisconnectedPeer {
   user_id: string;
   display_name: string;
   avatar_color: string;
-  avatar_data_url?: string | null;
+  avatar_rev?: string | null;
+  seat_index: number | null;
   disconnected_at_ms: number;
 }
 
@@ -65,7 +76,7 @@ export interface SavedProfile {
   user_id: string;
   display_name: string;
   avatar_color: string;
-  avatar_data_url?: string | null;
+  avatar_rev?: string | null;
   status_text?: string;
   is_host?: boolean;
   last_seen?: number;
@@ -79,46 +90,8 @@ export interface FileMatchSummary {
   total_count: number;
 }
 
-export interface IptvChannel {
-  name: string;
-  url: string;
-  group: string;
-}
-
-export interface PollOption {
-  id: number;
-  label: string;
-  votes: string[];
-}
-
-export interface RoomPoll {
-  id: string;
-  question: string;
-  created_by: string;
-  options: PollOption[];
-  closed: boolean;
-}
-
-export interface PomodoroState {
-  running: boolean;
-  phase: 'focus' | 'break';
-  duration_sec: number;
-  ends_at_ms: number;
-  remaining_sec: number;
-}
-
-export interface WhiteboardStroke {
-  id: string;
-  author: string;
-  color: string;
-  width: number;
-  tool: 'pen' | 'highlighter' | 'eraser';
-  points: [number, number][];
-  overlay: boolean;
-}
-
 export interface MediaSyncState {
-  active_app: string;
+  active_app: ActiveApp | string;
   title: string;
   media_url: string;
   media_key: string;
@@ -126,48 +99,34 @@ export interface MediaSyncState {
   host_media_token?: string | null;
   host_media_info?: HostMediaEntry | null;
   playing: boolean;
+  paused_for_buffering: boolean;
+  buffering_by?: string | null;
   position_sec: number;
   duration_sec: number;
   playback_rate: number;
   state_updated_at_ms: number;
   subtitle_name?: string | null;
-  subtitle_vtt?: string | null;
+  subtitle_rev: number;
   subtitle_offset_sec: number;
-  iptv_channels: IptvChannel[];
-  presenter_file_id?: string | null;
-  presenter_page: number;
-  vbrowser_url: string;
-  vbrowser_control: 'host' | 'shared';
-  vbrowser_privacy_shield: boolean;
 }
 
 export interface RoomSnapshot {
+  state_version: number;
   id: string;
   slug: string;
   name: string;
-  category: string;
   visibility: 'public' | 'private';
-  environment: string;
-  custom_backdrop?: string | null;
+  environment: TheaterScene | string;
   has_password: boolean;
   knock_required: boolean;
   seat_count: number;
   seats_locked: boolean;
   control_mode: 'shared' | 'mods' | 'host_only';
-  slow_mode_sec: number;
-  spatial_audio_default: boolean;
-  watchlist_md: string;
   media: MediaSyncState;
   participants: Participant[];
-  disconnected_peers?: DisconnectedPeer[];
+  disconnected_peers: DisconnectedPeer[];
   pending_knocks: KnockRequest[];
   file_match: FileMatchSummary;
-  pomodoro: PomodoroState;
-  active_poll: RoomPoll | null;
-  break_ends_at_ms: number | null;
-  break_label: string | null;
-  countdown_ends_at_ms: number | null;
-  whiteboard_strokes: WhiteboardStroke[];
   server_time_ms: number;
 }
 
@@ -175,7 +134,6 @@ export interface RoomPublicSummary {
   id: string;
   slug: string;
   name: string;
-  category: string;
   visibility: 'public' | 'private';
   environment: string;
   has_password: boolean;
@@ -201,16 +159,6 @@ export interface WatchHistoryEntry {
   updated_at: number;
 }
 
-export interface BookmarkEntry {
-  id: number;
-  media_key: string;
-  title: string;
-  position_sec: number;
-  note: string;
-  author: string;
-  created_at: number;
-}
-
 export interface ChatRecord {
   id: number;
   room_id: string;
@@ -234,22 +182,12 @@ export interface QueueItemRecord {
   created_at: number;
 }
 
-export interface RoomDropFile {
+export interface YtQualityOption {
   id: string;
-  room_slug: string;
-  file_name: string;
-  size_bytes: number;
-  mime_type: string;
-  uploaded_by: string;
-  created_at: number;
-}
-
-export interface FriendRecord {
-  owner_id: string;
-  friend_id: string;
-  friend_name: string;
-  avatar_color: string;
-  added_at: number;
+  height: number;
+  label: string;
+  mode: string;
+  approx_kbps: number;
 }
 
 export interface ServerStatus {
@@ -268,6 +206,11 @@ export interface ServerStatus {
   movies_folder?: string;
   vbrowser_available: boolean;
   ffmpeg_available: boolean;
+}
+
+export function avatarEndpointUrl(userId: string, rev?: string | null): string | null {
+  if (!rev) return null;
+  return `/api/avatars/${encodeURIComponent(userId)}?v=${encodeURIComponent(rev)}`;
 }
 
 export function formatTimecode(sec: number): string {

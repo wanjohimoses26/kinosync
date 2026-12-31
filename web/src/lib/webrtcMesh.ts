@@ -1,11 +1,16 @@
 /**
- * WebRTC Direct P2P Mesh Engine:
- * - Voice + HD Webcam + Uncapped 4K60 Screen Share
- * - True WebAudio Spatial Stereo Panning by Seat Index
- * - Smart Movie Voice Auto-Ducking (dips movie volume ~35% while a peer talks)
- * - Direct UDP P2P Failover DataChannel ("sync-control") so movie sync, chat, and
- *   Cloudflare tunnel URL rotations survive mid-movie tunnel drops uninterrupted!
+ * Hardened WebRTC P2P Mesh Engine:
+ * - Semantic track tagging (`track_meta: { trackId, kind: 'camera' | 'screen' }`)
+ *   so Screen Share works reliably WITH OR WITHOUT webcam enabled!
+ * - Adaptive screen-share bitrate & resolution caps (`saver` 720p15, `crisp` 1080p30, `high` 1080p60)
+ * - Perfect Negotiation (polite/impolite glare resolution) + ICE candidate queue + pending renegotiation
+ * - Clean resource lifecycle (cached `screenStream`, disconnects `MediaStreamAudioSourceNode`, pauses voice monitor at 0 peers)
+ * - Lazy connections (only opens WebRTC peer connections when voice/cam/screen or backup link is active)
+ * - 1-seat spatial audio pan = 0 (centered), gesture-safe AudioContext resume
  */
+
+export type ScreenSharePreset = 'saver' | 'crisp' | 'high';
+
 export interface PeerMediaState {
   userId: string;
   stream: MediaStream | null;
@@ -17,8 +22,15 @@ export interface PeerMediaState {
 interface PeerConnectionBundle {
   pc: RTCPeerConnection;
   dc: RTCDataChannel | null;
-  remoteStream: MediaStream;
+  polite: boolean;
+  makingOffer: boolean;
+  pendingRenegotiate: boolean;
+  pendingIce: RTCIceCandidateInit[];
+  remoteAvStream: MediaStream;
+  remoteScreenStream: MediaStream;
+  trackKinds: Map<string, 'camera' | 'screen'>;
   audioEl: HTMLAudioElement;
+  sourceNode: MediaStreamAudioSourceNode | null;
   gainNode: GainNode | null;
   pannerNode: StereoPannerNode | null;
   analyser: AnalyserNode | null;
@@ -39,12 +51,22 @@ const ICE_CONFIG: RTCConfiguration = {
   ],
 };
 
+const SCREEN_PRESETS: Record<
+  ScreenSharePreset,
+  { width: number; height: number; fps: number; maxBitrate: number }
+> = {
+  saver: { width: 1280, height: 720, fps: 15, maxBitrate: 1_500_000 },
+  crisp: { width: 1920, height: 1080, fps: 30, maxBitrate: 4_000_000 },
+  high: { width: 1920, height: 1080, fps: 60, maxBitrate: 8_000_000 },
+};
+
 export class WebRtcMesh {
   private selfId: string;
   private cb: MeshCallbacks;
   private peers = new Map<string, PeerConnectionBundle>();
   private localAvStream: MediaStream | null = null;
   private localScreenStream: MediaStream | null = null;
+  private screenMaxBitrate = SCREEN_PRESETS.crisp.maxBitrate;
   private audioCtx: AudioContext | null = null;
   private spatialEnabled = true;
   private deafened = false;
@@ -55,19 +77,37 @@ export class WebRtcMesh {
   constructor(selfId: string, cb: MeshCallbacks) {
     this.selfId = selfId;
     this.cb = cb;
-    this.startVoiceMonitor();
   }
 
   private ensureAudioCtx(): AudioContext | null {
     if (typeof window === 'undefined') return null;
     if (!this.audioCtx) {
-      const Ctor = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const Ctor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (Ctor) this.audioCtx = new Ctor();
     }
     if (this.audioCtx?.state === 'suspended') {
       this.audioCtx.resume().catch(() => {});
     }
     return this.audioCtx;
+  }
+
+  /** Call once on user gesture so spatial WebAudio output is never permanently silenced. */
+  resumeAudio(): void {
+    if (this.audioCtx?.state === 'suspended') {
+      this.audioCtx
+        .resume()
+        .then(() => {
+          for (const [uid, b] of this.peers) {
+            this.applyPeerVolume(uid, b);
+          }
+        })
+        .catch(() => {});
+    }
+    for (const b of this.peers.values()) {
+      b.audioEl.play().catch(() => {});
+    }
   }
 
   getLocalStream(): MediaStream | null {
@@ -78,7 +118,15 @@ export class WebRtcMesh {
     return this.localScreenStream;
   }
 
+  hasLocalMediaActive(): boolean {
+    const hasMic = Boolean(this.localAvStream?.getAudioTracks().some((t) => t.enabled && t.readyState === 'live'));
+    const hasCam = Boolean(this.localAvStream?.getVideoTracks().some((t) => t.readyState === 'live'));
+    const hasScreen = Boolean(this.localScreenStream?.getTracks().some((t) => t.readyState === 'live'));
+    return hasMic || hasCam || hasScreen;
+  }
+
   async enableMicrophone(enabled: boolean, deviceId?: string): Promise<MediaStream | null> {
+    this.resumeAudio();
     if (!enabled) {
       this.localAvStream?.getAudioTracks().forEach((t) => {
         t.enabled = false;
@@ -119,6 +167,7 @@ export class WebRtcMesh {
   }
 
   async enableCamera(enabled: boolean, deviceId?: string): Promise<MediaStream | null> {
+    this.resumeAudio();
     if (!enabled) {
       this.localAvStream?.getVideoTracks().forEach((t) => {
         t.stop();
@@ -153,13 +202,17 @@ export class WebRtcMesh {
     return this.localAvStream;
   }
 
-  async startScreenShare(highFps = true): Promise<MediaStream> {
+  async startScreenShare(preset: ScreenSharePreset = 'crisp'): Promise<MediaStream> {
+    this.resumeAudio();
     this.stopScreenShare();
+    const spec = SCREEN_PRESETS[preset];
+    this.screenMaxBitrate = spec.maxBitrate;
+
     const stream = await navigator.mediaDevices.getDisplayMedia({
       video: {
-        width: { ideal: 2560 },
-        height: { ideal: 1440 },
-        frameRate: { ideal: highFps ? 60 : 30 },
+        width: { ideal: spec.width, max: spec.width },
+        height: { ideal: spec.height, max: spec.height },
+        frameRate: { ideal: spec.fps, max: spec.fps },
       },
       audio: true,
     });
@@ -202,11 +255,12 @@ export class WebRtcMesh {
   }
 
   updateSeatPans(seatPositions: Record<string, number>, totalSeats: number): void {
-    const denom = Math.max(1, totalSeats - 1);
     for (const [uid, seatIdx] of Object.entries(seatPositions)) {
-      // Subtle cinema couch stereo pan (-0.55 left to +0.55 right)
-      const normalized = (seatIdx / denom) * 2 - 1;
-      const pan = Math.max(-0.55, Math.min(0.55, normalized * 0.55));
+      // Fix 1-seat bug: center audio cleanly when totalSeats <= 1!
+      const pan =
+        totalSeats <= 1
+          ? 0
+          : Math.max(-0.55, Math.min(0.55, ((seatIdx / (totalSeats - 1)) * 2 - 1) * 0.55));
       this.peerSeatPans.set(uid, pan);
       const b = this.peers.get(uid);
       if (b?.pannerNode && this.audioCtx) {
@@ -217,9 +271,9 @@ export class WebRtcMesh {
 
   private applyPeerVolume(userId: string, b: PeerConnectionBundle): void {
     const vol = this.deafened ? 0 : (this.peerVolumes.get(userId) ?? 1.0);
-    if (b.gainNode && this.audioCtx) {
+    if (b.gainNode && this.audioCtx && this.audioCtx.state === 'running') {
       b.gainNode.gain.setTargetAtTime(vol, this.audioCtx.currentTime, 0.05);
-      b.audioEl.muted = true; // Output routed via WebAudio Gain + StereoPanner
+      b.audioEl.muted = true;
     } else {
       b.audioEl.muted = this.deafened;
       b.audioEl.volume = Math.min(1, vol);
@@ -229,12 +283,14 @@ export class WebRtcMesh {
   async connectToPeer(remoteUserId: string, initiator: boolean): Promise<void> {
     if (remoteUserId === this.selfId) return;
     const bundle = this.ensurePeer(remoteUserId);
+    this.ensureVoiceMonitor();
 
     if (initiator) {
       if (!bundle.dc) {
         const dc = bundle.pc.createDataChannel('sync-control', { ordered: true });
         this.wireDataChannel(remoteUserId, bundle, dc);
       }
+      this.sendLocalTrackMetadata(remoteUserId);
       await this.renegotiate(remoteUserId, bundle);
     }
   }
@@ -246,6 +302,7 @@ export class WebRtcMesh {
       b.dc?.close();
       b.pc.close();
       b.audioEl.srcObject = null;
+      b.sourceNode?.disconnect();
       b.gainNode?.disconnect();
       b.pannerNode?.disconnect();
       b.analyser?.disconnect();
@@ -253,6 +310,10 @@ export class WebRtcMesh {
       // ignore
     }
     this.peers.delete(remoteUserId);
+    if (this.peers.size === 0 && this.speakingTimer !== null) {
+      clearInterval(this.speakingTimer);
+      this.speakingTimer = null;
+    }
     this.emitState();
   }
 
@@ -279,27 +340,110 @@ export class WebRtcMesh {
     return false;
   }
 
+  private sendLocalTrackMetadata(targetUserId: string): void {
+    const tracks: Record<string, 'camera' | 'screen'> = {};
+    this.localAvStream?.getVideoTracks().forEach((t) => {
+      tracks[t.id] = 'camera';
+    });
+    this.localScreenStream?.getVideoTracks().forEach((t) => {
+      tracks[t.id] = 'screen';
+    });
+    if (Object.keys(tracks).length > 0) {
+      this.cb.sendSignal(targetUserId, { kind: 'track_meta', tracks });
+    }
+  }
+
+  private classifyAndRouteVideoTrack(bundle: PeerConnectionBundle, track: MediaStreamTrack): void {
+    const kind = bundle.trackKinds.get(track.id) || 'camera';
+    const targetStream = kind === 'screen' ? bundle.remoteScreenStream : bundle.remoteAvStream;
+    const otherStream = kind === 'screen' ? bundle.remoteAvStream : bundle.remoteScreenStream;
+
+    if (otherStream.getTracks().some((t) => t.id === track.id)) {
+      otherStream.removeTrack(track);
+    }
+    if (!targetStream.getTracks().some((t) => t.id === track.id)) {
+      targetStream.addTrack(track);
+    }
+  }
+
   async handleSignal(fromUserId: string, signal: Record<string, unknown>): Promise<void> {
     if (fromUserId === this.selfId) return;
     const bundle = this.ensurePeer(fromUserId);
+    this.ensureVoiceMonitor();
     const kind = signal.kind as string;
 
     try {
+      if (kind === 'track_meta' && signal.tracks && typeof signal.tracks === 'object') {
+        const map = signal.tracks as Record<string, 'camera' | 'screen'>;
+        let reclassified = false;
+        for (const [tid, tkind] of Object.entries(map)) {
+          if (tkind === 'camera' || tkind === 'screen') {
+            bundle.trackKinds.set(tid, tkind);
+            const allTracks = [
+              ...bundle.remoteAvStream.getVideoTracks(),
+              ...bundle.remoteScreenStream.getVideoTracks(),
+            ];
+            const found = allTracks.find((t) => t.id === tid);
+            if (found) {
+              this.classifyAndRouteVideoTrack(bundle, found);
+              reclassified = true;
+            }
+          }
+        }
+        if (reclassified) this.emitState();
+        return;
+      }
+
       if (kind === 'offer') {
-        await bundle.pc.setRemoteDescription(new RTCSessionDescription(signal.sdp as RTCSessionDescriptionInit));
+        // Perfect Negotiation glare handling
+        const offerCollision = bundle.makingOffer || bundle.pc.signalingState !== 'stable';
+        if (offerCollision && !bundle.polite) {
+          return;
+        }
+        if (offerCollision && bundle.polite) {
+          await bundle.pc.setLocalDescription({ type: 'rollback' });
+        }
+        await bundle.pc.setRemoteDescription(
+          new RTCSessionDescription(signal.sdp as RTCSessionDescriptionInit)
+        );
+        await this.flushPendingIce(bundle);
         this.attachLocalTracks(bundle);
+        this.sendLocalTrackMetadata(fromUserId);
         const answer = await bundle.pc.createAnswer();
         await bundle.pc.setLocalDescription(answer);
         this.cb.sendSignal(fromUserId, { kind: 'answer', sdp: bundle.pc.localDescription });
       } else if (kind === 'answer') {
         if (bundle.pc.signalingState === 'have-local-offer') {
-          await bundle.pc.setRemoteDescription(new RTCSessionDescription(signal.sdp as RTCSessionDescriptionInit));
+          await bundle.pc.setRemoteDescription(
+            new RTCSessionDescription(signal.sdp as RTCSessionDescriptionInit)
+          );
+          await this.flushPendingIce(bundle);
+          if (bundle.pendingRenegotiate) {
+            bundle.pendingRenegotiate = false;
+            await this.renegotiate(fromUserId, bundle);
+          }
         }
       } else if (kind === 'ice' && signal.candidate) {
-        await bundle.pc.addIceCandidate(new RTCIceCandidate(signal.candidate as RTCIceCandidateInit));
+        const cand = signal.candidate as RTCIceCandidateInit;
+        if (bundle.pc.remoteDescription) {
+          await bundle.pc.addIceCandidate(new RTCIceCandidate(cand));
+        } else {
+          bundle.pendingIce.push(cand);
+        }
       }
     } catch {
-      // Ignore transient glare/race during rapid reconnects
+      // Ignore transient signaling races on rapid reconnects
+    }
+  }
+
+  private async flushPendingIce(bundle: PeerConnectionBundle): Promise<void> {
+    while (bundle.pendingIce.length > 0) {
+      const next = bundle.pendingIce.shift()!;
+      try {
+        await bundle.pc.addIceCandidate(new RTCIceCandidate(next));
+      } catch {
+        // ignore stale candidate
+      }
     }
   }
 
@@ -308,16 +452,24 @@ export class WebRtcMesh {
     if (existing) return existing;
 
     const pc = new RTCPeerConnection(ICE_CONFIG);
-    const remoteStream = new MediaStream();
+    const remoteAvStream = new MediaStream();
+    const remoteScreenStream = new MediaStream();
     const audioEl = new Audio();
     audioEl.autoplay = true;
-    audioEl.srcObject = remoteStream;
+    audioEl.srcObject = remoteAvStream;
 
     const bundle: PeerConnectionBundle = {
       pc,
       dc: null,
-      remoteStream,
+      polite: this.selfId < remoteUserId,
+      makingOffer: false,
+      pendingRenegotiate: false,
+      pendingIce: [],
+      remoteAvStream,
+      remoteScreenStream,
+      trackKinds: new Map(),
       audioEl,
+      sourceNode: null,
       gainNode: null,
       pannerNode: null,
       analyser: null,
@@ -336,13 +488,23 @@ export class WebRtcMesh {
 
     pc.ontrack = (ev) => {
       const track = ev.track;
-      if (!bundle.remoteStream.getTracks().some((t) => t.id === track.id)) {
-        bundle.remoteStream.addTrack(track);
+      track.onended = () => {
+        bundle.remoteAvStream.removeTrack(track);
+        bundle.remoteScreenStream.removeTrack(track);
+        this.emitState();
+      };
+
+      if (track.kind === 'video') {
+        this.classifyAndRouteVideoTrack(bundle, track);
+      } else if (track.kind === 'audio') {
+        if (!bundle.remoteAvStream.getTracks().some((t) => t.id === track.id)) {
+          bundle.remoteAvStream.addTrack(track);
+        }
+        if (!bundle.gainNode) {
+          this.setupSpatialAudioPipeline(remoteUserId, bundle);
+        }
+        bundle.audioEl.play().catch(() => {});
       }
-      if (track.kind === 'audio' && !bundle.gainNode) {
-        this.setupSpatialAudioPipeline(remoteUserId, bundle);
-      }
-      bundle.audioEl.play().catch(() => {});
       this.emitState();
     };
 
@@ -362,13 +524,14 @@ export class WebRtcMesh {
     const ctx = this.ensureAudioCtx();
     if (!ctx) return;
     try {
-      const source = ctx.createMediaStreamSource(bundle.remoteStream);
+      const source = ctx.createMediaStreamSource(bundle.remoteAvStream);
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
       const gain = ctx.createGain();
       const panner = ctx.createStereoPanner();
       panner.pan.value = this.spatialEnabled ? (this.peerSeatPans.get(userId) ?? 0) : 0;
       source.connect(analyser).connect(gain).connect(panner).connect(ctx.destination);
+      bundle.sourceNode = source;
       bundle.analyser = analyser;
       bundle.gainNode = gain;
       bundle.pannerNode = panner;
@@ -387,7 +550,7 @@ export class WebRtcMesh {
         const parsed = JSON.parse(String(ev.data)) as Record<string, unknown>;
         this.cb.onP2PMessage(remoteUserId, parsed);
       } catch {
-        // ignore malformed frames
+        // ignore
       }
     };
   }
@@ -403,9 +566,25 @@ export class WebRtcMesh {
     for (const s of streams) {
       for (const track of s.getTracks()) {
         if (!existingIds.has(track.id)) {
-          bundle.pc.addTrack(track, s);
+          const sender = bundle.pc.addTrack(track, s);
+          if (s === this.localScreenStream && track.kind === 'video') {
+            this.applySenderBitrateCap(sender, this.screenMaxBitrate);
+          }
         }
       }
+    }
+  }
+
+  private applySenderBitrateCap(sender: RTCRtpSender, maxBitrate: number): void {
+    try {
+      const params = sender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) {
+        params.encodings = [{}];
+      }
+      params.encodings[0].maxBitrate = maxBitrate;
+      void sender.setParameters(params).catch(() => {});
+    } catch {
+      // ignore unsupported browsers
     }
   }
 
@@ -425,22 +604,30 @@ export class WebRtcMesh {
         }
       }
       this.attachLocalTracks(bundle);
+      this.sendLocalTrackMetadata(uid);
       await this.renegotiate(uid, bundle);
     }
   }
 
   private async renegotiate(remoteUserId: string, bundle: PeerConnectionBundle): Promise<void> {
-    if (bundle.pc.signalingState !== 'stable') return;
+    if (bundle.pc.signalingState !== 'stable') {
+      bundle.pendingRenegotiate = true;
+      return;
+    }
     try {
+      bundle.makingOffer = true;
       const offer = await bundle.pc.createOffer();
       await bundle.pc.setLocalDescription(offer);
       this.cb.sendSignal(remoteUserId, { kind: 'offer', sdp: bundle.pc.localDescription });
     } catch {
       // ignore
+    } finally {
+      bundle.makingOffer = false;
     }
   }
 
-  private startVoiceMonitor(): void {
+  private ensureVoiceMonitor(): void {
+    if (this.speakingTimer !== null) return;
     const buf = new Uint8Array(64);
     this.speakingTimer = window.setInterval(() => {
       let changed = false;
@@ -450,8 +637,7 @@ export class WebRtcMesh {
         b.analyser.getByteFrequencyData(buf);
         let sum = 0;
         for (let i = 0; i < buf.length; i++) sum += buf[i];
-        const avg = sum / buf.length;
-        const nowSpeaking = avg > 18;
+        const nowSpeaking = sum / buf.length > 18;
         if (nowSpeaking) anySpeaking = true;
         if (nowSpeaking !== b.speaking) {
           b.speaking = nowSpeaking;
@@ -460,18 +646,17 @@ export class WebRtcMesh {
       }
       this.cb.onVoiceActivity(anySpeaking);
       if (changed) this.emitState();
-    }, 180);
+    }, 200);
   }
 
   private emitState(): void {
     const map: Record<string, PeerMediaState> = {};
     for (const [uid, b] of this.peers) {
-      const videoTracks = b.remoteStream.getVideoTracks();
-      const screenTrack = videoTracks.length > 1 ? videoTracks[1] : null;
+      const hasScreen = b.remoteScreenStream.getVideoTracks().some((t) => t.readyState === 'live');
       map[uid] = {
         userId: uid,
-        stream: b.remoteStream,
-        screenStream: screenTrack ? new MediaStream([screenTrack]) : null,
+        stream: b.remoteAvStream,
+        screenStream: hasScreen ? b.remoteScreenStream : null,
         speaking: b.speaking,
         p2pConnected: b.dc?.readyState === 'open',
       };

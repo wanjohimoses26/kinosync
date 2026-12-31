@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { SavedProfile, ServerStatus } from './types';
+import { avatarEndpointUrl, SavedProfile, ServerStatus } from './types';
 import { LobbyView } from './components/LobbyView';
 import { RoomView } from './components/RoomView';
 import { defaultAvatarForName } from './components/Avatars';
@@ -11,7 +11,7 @@ function getOrCreateLocalIdentity() {
     localStorage.setItem('kinosync_uid', uid);
   }
   const name = localStorage.getItem('kinosync_name') || `Viewer ${uid.slice(-4).toUpperCase()}`;
-  const color = localStorage.getItem('kinosync_color') || '#E5A93C';
+  const color = localStorage.getItem('kinosync_color') || '#e8a849';
   const storedAvatar = localStorage.getItem('kinosync_avatar');
   const avatarUrl = storedAvatar !== null ? storedAvatar : defaultAvatarForName(name);
   const statusText = localStorage.getItem('kinosync_status') || '';
@@ -30,6 +30,7 @@ export const App: React.FC = () => {
   const [displayName, setDisplayName] = useState(initial.name);
   const [avatarColor, setAvatarColor] = useState(initial.color);
   const [avatarUrl, setAvatarUrl] = useState(initial.avatarUrl);
+  const [avatarRev, setAvatarRev] = useState<string | null>(null);
   const [statusText, setStatusText] = useState(initial.statusText);
   const [savedProfiles, setSavedProfiles] = useState<SavedProfile[]>([]);
   const [profileRestored, setProfileRestored] = useState(() => localStorage.getItem('kinosync_name_set') === '1');
@@ -43,8 +44,7 @@ export const App: React.FC = () => {
     try {
       const res = await fetch('/api/status');
       if (res.ok) {
-        const d = (await res.json()) as ServerStatus;
-        setStatus(d);
+        setStatus((await res.json()) as ServerStatus);
       }
     } catch {
       // ignore transient reconnect
@@ -78,34 +78,38 @@ export const App: React.FC = () => {
             user_id: uid,
             display_name: clean,
             avatar_color: color,
-            avatar_data_url: avatar || null,
+            avatar_data_url: avatar.startsWith('data:image/') ? avatar : null,
             status_text: st,
           }),
         })
-          .then(() => void fetchSavedProfiles())
+          .then((r) => r.json())
+          .then((d) => {
+            if (d.profile?.avatar_rev) setAvatarRev(d.profile.avatar_rev);
+            void fetchSavedProfiles();
+          })
           .catch(() => {});
       }, 250);
     },
     [fetchSavedProfiles]
   );
 
+  // Only poll /api/status while in the Lobby (ZERO background polling inside live screening rooms!)
   useEffect(() => {
     void fetchStatus();
     void fetchSavedProfiles();
-    const id = window.setInterval(fetchStatus, 8000);
     const onPop = () => setActiveSlug(parseSlugFromLocation());
     window.addEventListener('popstate', onPop);
-    return () => {
-      clearInterval(id);
-      window.removeEventListener('popstate', onPop);
-    };
+    return () => window.removeEventListener('popstate', onPop);
   }, [fetchStatus, fetchSavedProfiles]);
 
-  // Auto-restore profile from host SQLite vault if localStorage was empty (e.g. different browser / fresh session)
-  // OR sync our existing localStorage profile up to the server so it is never lost on rejoin!
   useEffect(() => {
-    if (!status) return;
-    if (syncedInitialRef.current) return;
+    if (activeSlug) return;
+    const id = window.setInterval(fetchStatus, 10_000);
+    return () => clearInterval(id);
+  }, [activeSlug, fetchStatus]);
+
+  useEffect(() => {
+    if (!status || syncedInitialRef.current) return;
     syncedInitialRef.current = true;
 
     const alreadySet = localStorage.getItem('kinosync_name_set') === '1';
@@ -125,16 +129,17 @@ export const App: React.FC = () => {
         if (prof && prof.display_name && !prof.display_name.startsWith('Viewer ')) {
           setUserId(prof.user_id);
           setDisplayName(prof.display_name);
-          setAvatarColor(prof.avatar_color || '#E5A93C');
-          const nextAv = prof.avatar_data_url || defaultAvatarForName(prof.display_name);
+          setAvatarColor(prof.avatar_color || '#e8a849');
+          setAvatarRev(prof.avatar_rev || null);
+          const nextAv =
+            avatarEndpointUrl(prof.user_id, prof.avatar_rev) || defaultAvatarForName(prof.display_name);
           setAvatarUrl(nextAv);
           setStatusText(prof.status_text || '');
           setProfileRestored(true);
           try {
             localStorage.setItem('kinosync_uid', prof.user_id);
             localStorage.setItem('kinosync_name', prof.display_name);
-            localStorage.setItem('kinosync_color', prof.avatar_color || '#E5A93C');
-            localStorage.setItem('kinosync_avatar', nextAv);
+            localStorage.setItem('kinosync_color', prof.avatar_color || '#e8a849');
             localStorage.setItem('kinosync_status', prof.status_text || '');
             localStorage.setItem('kinosync_name_set', '1');
           } catch {
@@ -163,7 +168,9 @@ export const App: React.FC = () => {
     try {
       localStorage.setItem('kinosync_name', name);
       localStorage.setItem('kinosync_color', color);
-      localStorage.setItem('kinosync_avatar', resolvedAvatar);
+      if (resolvedAvatar.startsWith('data:image/') || resolvedAvatar === '') {
+        localStorage.setItem('kinosync_avatar', resolvedAvatar);
+      }
       localStorage.setItem('kinosync_status', resolvedStatus);
       if (name.trim() && !name.trim().startsWith('Viewer ')) {
         localStorage.setItem('kinosync_name_set', '1');
@@ -175,25 +182,25 @@ export const App: React.FC = () => {
   };
 
   const handleRestoreProfile = (prof: SavedProfile) => {
-    const nextAv = prof.avatar_data_url || defaultAvatarForName(prof.display_name);
+    const nextAv =
+      avatarEndpointUrl(prof.user_id, prof.avatar_rev) || defaultAvatarForName(prof.display_name);
     const nextSt = prof.status_text || '';
     setUserId(prof.user_id);
     setDisplayName(prof.display_name);
-    setAvatarColor(prof.avatar_color || '#E5A93C');
+    setAvatarColor(prof.avatar_color || '#e8a849');
+    setAvatarRev(prof.avatar_rev || null);
     setAvatarUrl(nextAv);
     setStatusText(nextSt);
     setProfileRestored(true);
     try {
       localStorage.setItem('kinosync_uid', prof.user_id);
       localStorage.setItem('kinosync_name', prof.display_name);
-      localStorage.setItem('kinosync_color', prof.avatar_color || '#E5A93C');
-      localStorage.setItem('kinosync_avatar', nextAv);
+      localStorage.setItem('kinosync_color', prof.avatar_color || '#e8a849');
       localStorage.setItem('kinosync_status', nextSt);
       localStorage.setItem('kinosync_name_set', '1');
     } catch {
-      // ignore storage errors
+      // ignore
     }
-    persistProfileToServer(prof.user_id, prof.display_name, prof.avatar_color || '#E5A93C', nextAv, nextSt);
   };
 
   const handleForgetProfile = async (uid: string) => {
@@ -227,6 +234,7 @@ export const App: React.FC = () => {
         displayName={displayName}
         avatarColor={avatarColor}
         avatarUrl={avatarUrl}
+        avatarRev={avatarRev}
         statusText={statusText}
         profileRestored={profileRestored}
         savedProfiles={savedProfiles}
@@ -245,6 +253,8 @@ export const App: React.FC = () => {
       profileName={displayName}
       profileColor={avatarColor}
       profileAvatarUrl={avatarUrl}
+      profileAvatarRev={avatarRev}
+      profileStatusText={statusText}
       savedProfiles={savedProfiles}
       currentUserId={userId}
       onUpdateProfile={handleUpdateProfile}

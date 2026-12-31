@@ -1,4 +1,5 @@
 pub mod media_helper;
+pub mod media_proxy;
 pub mod security;
 pub mod sync_engine;
 pub mod virtual_browser;
@@ -16,33 +17,101 @@ use crate::server::media_helper::{
 };
 use crate::server::security::{hash_ip, hash_password};
 use crate::server::sync_engine::{
-    IptvChannel, KnockRequest, LocalFileInfo, Participant, PollOption, RoomHub, RoomPoll,
-    RoomRole, WhiteboardStroke,
+    can_trigger_buffer_hold, next_connection_id, normalize_environment, short_rev_hash,
+    KnockRequest, LocalFileInfo, Participant, RoomHub, RoomRole,
 };
-use crate::server::virtual_browser::{VBrowserInput, VirtualBrowserSession};
 use crate::tunnel::{TunnelStatus, TunnelSupervisor};
 use crate::updater;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, Multipart, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::RwLock;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{mpsc, oneshot, RwLock};
 use uuid::Uuid;
 
 #[derive(RustEmbed)]
 #[folder = "web/dist"]
 struct WebAssets;
+
+#[derive(Clone)]
+struct CachedAvatar {
+    rev: String,
+    mime: String,
+    bytes: bytes::Bytes,
+}
+
+fn avatar_cache() -> &'static RwLock<HashMap<String, CachedAvatar>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, CachedAvatar>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn shared_search_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(10))
+            .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36")
+            .build()
+            .expect("search http client")
+    })
+}
+
+fn decode_data_url_bytes(data_url: &str) -> Option<(String, Vec<u8>)> {
+    let rest = data_url.strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    if meta.ends_with(";base64") {
+        let mime = meta.trim_end_matches(";base64");
+        if !mime.starts_with("image/") {
+            return None;
+        }
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(payload.trim())
+            .ok()?;
+        Some((mime.to_string(), decoded))
+    } else if meta.starts_with("image/svg+xml") {
+        let decoded = urlencoding::decode(payload).ok()?;
+        Some(("image/svg+xml; charset=utf-8".to_string(), decoded.into_owned().into_bytes()))
+    } else {
+        None
+    }
+}
+
+async fn cache_avatar_from_data_url(user_id: &str, data_url: &str) -> Option<String> {
+    let (mime, raw) = decode_data_url_bytes(data_url)?;
+    if raw.len() > 140_000 {
+        return None;
+    }
+    let rev = short_rev_hash(data_url);
+    let mut cache = avatar_cache().write().await;
+    if cache.len() > 256 {
+        cache.clear();
+    }
+    cache.insert(
+        user_id.to_string(),
+        CachedAvatar {
+            rev: rev.clone(),
+            mime,
+            bytes: bytes::Bytes::from(raw),
+        },
+    );
+    Some(rev)
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -64,13 +133,26 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/rooms/{slug}/verify", post(api_verify_room))
         .route("/api/rooms/{slug}/chat", get(api_get_chat))
         .route("/api/rooms/{slug}/queue", get(api_get_queue))
+        .route("/api/rooms/{slug}/subtitle.vtt", get(api_get_room_subtitle))
         .route("/api/rooms/{slug}/drops", get(api_list_drops))
-        .route("/api/rooms/{slug}/upload", post(api_upload_drop))
+        .route(
+            "/api/rooms/{slug}/upload",
+            post(api_upload_drop).layer(DefaultBodyLimit::max(260 * 1024 * 1024)),
+        )
         .route("/api/rooms/{slug}/transfers", get(api_list_transfers))
         .route("/api/rooms/{slug}/transfer/init", post(api_transfer_init))
-        .route("/api/rooms/{slug}/transfer/{id}/status", get(api_transfer_status))
-        .route("/api/rooms/{slug}/transfer/{id}/chunk", post(api_transfer_chunk))
-        .route("/api/rooms/{slug}/transfer/{id}/complete", post(api_transfer_complete))
+        .route(
+            "/api/rooms/{slug}/transfer/{id}/status",
+            get(api_transfer_status),
+        )
+        .route(
+            "/api/rooms/{slug}/transfer/{id}/chunk",
+            post(api_transfer_chunk).layer(DefaultBodyLimit::max(18 * 1024 * 1024)),
+        )
+        .route(
+            "/api/rooms/{slug}/transfer/{id}/complete",
+            post(api_transfer_complete),
+        )
         .route("/api/drops/{id}", get(api_download_drop))
         .route("/api/history", get(api_history))
         .route("/api/history/{id}", delete(api_delete_history))
@@ -80,6 +162,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/profile", get(api_get_profile).post(api_save_profile))
         .route("/api/profiles", get(api_list_profiles))
         .route("/api/profiles/{user_id}", delete(api_delete_profile))
+        .route("/api/avatars/{user_id}", get(api_get_avatar))
         .route("/api/friends", get(api_list_friends).post(api_add_friend))
         .route("/api/friends/{owner}/{friend}", delete(api_remove_friend))
         .route("/api/qr", get(api_qr_svg))
@@ -89,9 +172,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/rendezvous/configure", post(api_rendezvous_configure))
         .route("/api/rendezvous/resolve", post(api_rendezvous_resolve))
         .route("/api/media/register", post(api_register_host_media))
+        .route("/api/media/proxy", get(api_media_proxy))
         .route("/api/movies-folder", get(api_list_movies_folder))
         .route("/api/movies-folder/open", post(api_open_movies_folder))
         .route("/api/youtube/search", get(api_youtube_search))
+        .route("/api/youtube/info", get(api_youtube_info))
         .route("/api/youtube/resolve", get(api_youtube_resolve))
         .route("/api/youtube/stream/{id}", get(api_youtube_stream))
         .route("/api/update/check", get(api_update_check))
@@ -186,19 +271,9 @@ async fn api_status(
         "rss_mb": (current_rss_mb() * 10.0).round() / 10.0,
         "is_host_machine": is_host_machine,
         "movies_folder": movies_library_dir().display().to_string(),
-        "vbrowser_available": true,
-        "ffmpeg_available": which_ffmpeg()
+        "vbrowser_available": false,
+        "ffmpeg_available": yt_stream::ffmpeg_is_available()
     }))
-}
-
-fn which_ffmpeg() -> bool {
-    std::process::Command::new("ffmpeg")
-        .arg("-version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
 }
 
 async fn api_list_rooms(
@@ -316,6 +391,23 @@ async fn api_get_queue(State(state): State<AppState>, Path(slug): Path<String>) 
     Json(json!({ "queue": queue }))
 }
 
+async fn api_get_room_subtitle(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+) -> Response {
+    let room = state.hub.get_or_create_room(&slug).await;
+    let vtt_opt = room.read().await.subtitle_vtt.clone();
+    match vtt_opt {
+        Some(vtt) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/vtt; charset=utf-8")
+            .header(header::CACHE_CONTROL, "public, max-age=3600")
+            .body(axum::body::Body::from(vtt))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        None => (StatusCode::NOT_FOUND, "No active subtitles").into_response(),
+    }
+}
+
 async fn api_list_drops(State(state): State<AppState>, Path(slug): Path<String>) -> impl IntoResponse {
     let drops = state.hub.media_registry.list_room_drops(&slug);
     Json(json!({ "files": drops }))
@@ -361,11 +453,15 @@ async fn api_upload_drop(
             let file_id = Uuid::new_v4().simple().to_string();
             let dest = state.hub.media_registry.room_drop_path(&slug, &file_id, &ext);
             let Ok(mut out) = tokio::fs::File::create(&dest).await else {
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Cannot create file" }))).into_response();
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": "Cannot create file" })),
+                )
+                    .into_response();
             };
 
             let mut total: u64 = 0;
-            const MAX_DROP_BYTES: u64 = 250 * 1024 * 1024; // 250 MB cap per room drop
+            const MAX_DROP_BYTES: u64 = 250 * 1024 * 1024;
             while let Ok(Some(chunk)) = field.chunk().await {
                 total += chunk.len() as u64;
                 if total > MAX_DROP_BYTES {
@@ -380,7 +476,11 @@ async fn api_upload_drop(
                 if out.write_all(&chunk).await.is_err() {
                     drop(out);
                     let _ = tokio::fs::remove_file(&dest).await;
-                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Write failed" }))).into_response();
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": "Write failed" })),
+                    )
+                        .into_response();
                 }
             }
             let _ = out.flush().await;
@@ -464,7 +564,11 @@ async fn api_transfer_status(
 ) -> impl IntoResponse {
     match state.hub.media_registry.get_movie_transfer(&id) {
         Some(sess) => (StatusCode::OK, Json(json!({ "transfer": sess }))).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "Transfer not found" }))).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Transfer not found" })),
+        )
+            .into_response(),
     }
 }
 
@@ -497,11 +601,25 @@ async fn api_transfer_chunk(
     }
 }
 
+#[derive(Deserialize, Default)]
+struct TransferCompleteReq {
+    expected_hash: Option<String>,
+}
+
 async fn api_transfer_complete(
     State(state): State<AppState>,
     Path((slug, id)): Path<(String, String)>,
+    body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    match state.hub.media_registry.complete_movie_transfer(&id).await {
+    let expected_hash = serde_json::from_slice::<TransferCompleteReq>(&body)
+        .ok()
+        .and_then(|b| b.expected_hash);
+    match state
+        .hub
+        .media_registry
+        .complete_movie_transfer(&id, expected_hash.as_deref())
+        .await
+    {
         Ok((sess, entry)) => {
             state
                 .hub
@@ -511,7 +629,7 @@ async fn api_transfer_complete(
             room.read().await.broadcast_json(&json!({
                 "type": "toast",
                 "level": "ok",
-                "message": format!("{} finished sending \"{}\" — Ready for zero-buffer Twin-Play!", sess.sender_name, sess.file_name)
+                "message": format!("{} finished sending \"{}\" — ready for local sync!", sess.sender_name, sess.file_name)
             }));
             (StatusCode::OK, Json(json!({ "transfer": sess, "media": entry }))).into_response()
         }
@@ -549,7 +667,11 @@ async fn api_rendezvous_configure(
     Json(req): Json<RendezvousConfigReq>,
 ) -> impl IntoResponse {
     if !is_local_request(&headers, addr) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Host computer only" }))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Host computer only" })),
+        )
+            .into_response();
     }
     let (relay, backup, custom_pub) = {
         let mut cfg = state.config.write().await;
@@ -594,7 +716,6 @@ async fn api_rendezvous_configure(
         .into_response();
     }
 
-    // Automatically start the free Internet tunnel if it isn't already running (so users NEVER get stuck offline!)
     let mut base_url = if !custom_pub.is_empty() {
         Some(custom_pub)
     } else {
@@ -617,7 +738,7 @@ async fn api_rendezvous_configure(
         }
         base_url = state
             .tunnel
-            .wait_for_ready_url(std::time::Duration::from_secs(18))
+            .wait_for_ready_url(Duration::from_secs(18))
             .await;
     }
 
@@ -646,7 +767,6 @@ async fn api_rendezvous_configure(
         return Json(json!({ "ok": st.state == "published", "status": st })).into_response();
     }
 
-    // Fallback if tunnel is still warming up or user has no internet access at all
     Json(json!({
         "ok": true,
         "pending": true,
@@ -656,7 +776,7 @@ async fn api_rendezvous_configure(
             "relay_used": "Connecting",
             "active_relays": [],
             "state": "pending",
-            "message": "Saved! Your Internet link is still connecting — it will publish automatically as soon as it's ready. Meanwhile, your Same Wi-Fi link above works right now.",
+            "message": "Saved! Your Internet link is still connecting — it will publish automatically as soon as it's ready.",
             "last_published_url": null,
             "last_published_at": null,
             "retry_after_sec": 0
@@ -797,25 +917,53 @@ async fn api_get_profile(
     } else {
         None
     };
-    Json(json!({ "profile": prof }))
-}
 
-async fn api_list_profiles(State(state): State<AppState>) -> impl IntoResponse {
-    let profiles = state.hub.db.list_recent_profiles(16).unwrap_or_default();
-    let list: Vec<Value> = profiles
-        .into_iter()
-        .map(|p| {
-            json!({
+    if let Some(p) = prof {
+        let rev = if let Some(ref data) = p.avatar_data_url {
+            cache_avatar_from_data_url(&p.user_id, data).await
+        } else {
+            None
+        };
+        return Json(json!({
+            "profile": {
                 "user_id": p.user_id,
                 "display_name": p.display_name,
                 "avatar_color": p.avatar_color,
-                "avatar_data_url": p.avatar_data_url,
+                "avatar_rev": rev,
                 "status_text": p.status_text,
                 "is_host": p.token == "host_local",
                 "last_seen": p.last_seen
-            })
-        })
-        .collect();
+            }
+        }));
+    }
+    Json(json!({ "profile": null }))
+}
+
+/// Returns compact saved profiles (< 5 KB total — ZERO inline base64 images!).
+/// Images load lazily via `GET /api/avatars/{user_id}?v={avatar_rev}`.
+async fn api_list_profiles(State(state): State<AppState>) -> impl IntoResponse {
+    let db = state.hub.db.clone();
+    let profiles = tokio::task::spawn_blocking(move || db.list_recent_profiles(16).unwrap_or_default())
+        .await
+        .unwrap_or_default();
+
+    let mut list = Vec::with_capacity(profiles.len());
+    for p in profiles {
+        let rev = if let Some(ref data) = p.avatar_data_url {
+            cache_avatar_from_data_url(&p.user_id, data).await
+        } else {
+            None
+        };
+        list.push(json!({
+            "user_id": p.user_id,
+            "display_name": p.display_name,
+            "avatar_color": p.avatar_color,
+            "avatar_rev": rev,
+            "status_text": p.status_text,
+            "is_host": p.token == "host_local",
+            "last_seen": p.last_seen
+        }));
+    }
     Json(json!({ "profiles": list }))
 }
 
@@ -823,8 +971,53 @@ async fn api_delete_profile(
     State(state): State<AppState>,
     Path(user_id): Path<String>,
 ) -> impl IntoResponse {
+    avatar_cache().write().await.remove(&user_id);
     let _ = state.hub.db.delete_profile_by_user_id(&user_id);
     Json(json!({ "ok": true }))
+}
+
+/// Serves decoded binary avatar image bytes with immutable long-term caching.
+async fn api_get_avatar(
+    State(state): State<AppState>,
+    Path(user_id): Path<String>,
+) -> Response {
+    if let Some(hit) = avatar_cache().read().await.get(&user_id).cloned() {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, hit.mime)
+            .header(header::ETAG, format!("\"{}\"", hit.rev))
+            .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+            .body(axum::body::Body::from(hit.bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    let db = state.hub.db.clone();
+    let uid = user_id.clone();
+    let data_url = tokio::task::spawn_blocking(move || {
+        db.get_profile_by_user_id(&uid)
+            .ok()
+            .flatten()
+            .and_then(|p| p.avatar_data_url)
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if let Some(raw_url) = data_url {
+        if cache_avatar_from_data_url(&user_id, &raw_url).await.is_some() {
+            if let Some(hit) = avatar_cache().read().await.get(&user_id).cloned() {
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, hit.mime)
+                    .header(header::ETAG, format!("\"{}\"", hit.rev))
+                    .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+                    .body(axum::body::Body::from(hit.bytes))
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
+        }
+    }
+
+    (StatusCode::NOT_FOUND, "Avatar not found").into_response()
 }
 
 #[derive(Deserialize)]
@@ -860,20 +1053,43 @@ async fn api_save_profile(
         )
             .into_response();
     }
+
+    let sanitized_avatar = req
+        .avatar_data_url
+        .filter(|s| s.starts_with("data:image/") && s.len() <= 120_000);
+    let avatar_rev = if let Some(ref data) = sanitized_avatar {
+        cache_avatar_from_data_url(&req.user_id, data).await
+    } else {
+        avatar_cache().write().await.remove(&req.user_id);
+        None
+    };
+
     let prof = ProfileRecord {
         token: tok,
-        user_id: req.user_id,
-        display_name: clean_name,
-        avatar_color: req.avatar_color,
-        avatar_data_url: req
-            .avatar_data_url
-            .filter(|s| s.starts_with("data:image/") && s.len() <= 120_000),
+        user_id: req.user_id.clone(),
+        display_name: clean_name.clone(),
+        avatar_color: req.avatar_color.clone(),
+        avatar_data_url: sanitized_avatar,
         status_text: req.status_text.unwrap_or_default().chars().take(60).collect(),
         created_at: now,
         last_seen: now,
     };
-    let _ = state.hub.db.upsert_profile(&prof);
-    Json(json!({ "profile": prof })).into_response()
+    let db = state.hub.db.clone();
+    let prof_for_db = prof.clone();
+    let _ = tokio::task::spawn_blocking(move || db.upsert_profile(&prof_for_db)).await;
+
+    Json(json!({
+        "profile": {
+            "user_id": prof.user_id,
+            "display_name": prof.display_name,
+            "avatar_color": prof.avatar_color,
+            "avatar_rev": avatar_rev,
+            "status_text": prof.status_text,
+            "is_host": is_host,
+            "last_seen": prof.last_seen
+        }
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -938,10 +1154,14 @@ async fn api_tunnel_rotate(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     if !is_local_request(&headers, addr) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Host computer only" }))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Host computer only" })),
+        )
+            .into_response();
     }
     state.tunnel.rotate().await;
-    Json(json!({ "ok": true, "message": "Rotating Cloudflare tunnel..." })).into_response()
+    Json(json!({ "ok": true, "message": "Refreshing Internet link…" })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -958,7 +1178,11 @@ async fn api_tunnel_mode(
     Json(req): Json<TunnelModeReq>,
 ) -> impl IntoResponse {
     if !is_local_request(&headers, addr) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Host computer only" }))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Host computer only" })),
+        )
+            .into_response();
     }
     let (tok, url) = {
         let mut cfg = state.config.write().await;
@@ -989,7 +1213,11 @@ async fn api_register_host_media(
     Json(req): Json<RegisterHostMediaReq>,
 ) -> impl IntoResponse {
     if !is_local_request(&headers, addr) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Host computer only" }))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Host computer only" })),
+        )
+            .into_response();
     }
     match state
         .hub
@@ -1008,6 +1236,16 @@ async fn api_register_host_media(
     }
 }
 
+#[derive(Deserialize)]
+struct MediaProxyQuery {
+    url: String,
+    download: Option<u8>,
+}
+
+async fn api_media_proxy(Query(q): Query<MediaProxyQuery>, headers: HeaderMap) -> Response {
+    media_proxy::proxy_remote_media(&q.url, q.download.unwrap_or(0) == 1, &headers).await
+}
+
 async fn api_list_movies_folder(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
@@ -1020,34 +1258,41 @@ async fn api_list_movies_folder(
         }))
         .into_response();
     }
-    let mut files = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&dir) {
-        for entry in rd.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
+    let dir_clone = dir.clone();
+    let files = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&dir_clone) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                if !matches!(ext.as_str(), "mp4" | "mkv" | "webm" | "mov" | "m4v" | "avi") {
+                    continue;
+                }
+                let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                let file_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                out.push(json!({
+                    "file_name": file_name,
+                    "path": path.display().to_string(),
+                    "size_bytes": size_bytes
+                }));
             }
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_lowercase();
-            if !matches!(ext.as_str(), "mp4" | "mkv" | "webm" | "mov" | "m4v" | "avi") {
-                continue;
-            }
-            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            let file_name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .to_string();
-            files.push(json!({
-                "file_name": file_name,
-                "path": path.display().to_string(),
-                "size_bytes": size_bytes
-            }));
         }
-    }
+        out
+    })
+    .await
+    .unwrap_or_default();
+
     Json(json!({
         "folder": dir.display().to_string(),
         "files": files
@@ -1060,7 +1305,11 @@ async fn api_open_movies_folder(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     if !is_local_request(&headers, addr) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Host computer only" }))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Host computer only" })),
+        )
+            .into_response();
     }
     let dir = movies_library_dir();
     let _ = open::that(&dir);
@@ -1124,7 +1373,7 @@ fn collect_yt_videos(val: &Value, out: &mut Vec<Value>, seen: &mut std::collecti
                             .get("lengthText")
                             .and_then(|t| t.get("simpleText"))
                             .and_then(|s| s.as_str())
-                            .unwrap_or("LIVE")
+                            .unwrap_or("")
                             .to_string();
                         let views = vr
                             .get("shortViewCountText")
@@ -1169,48 +1418,28 @@ async fn api_youtube_search(Query(query): Query<YouTubeSearchQuery>) -> impl Int
     let raw_q = query.q.unwrap_or_default();
     let trimmed = raw_q.trim();
     let q = if trimmed.is_empty() {
-        "official movie trailers 2025 2026"
+        "official movie trailers 4k"
     } else {
         trimmed
     };
     let encoded = url_encode_query(q);
     let url = format!("https://www.youtube.com/results?search_query={encoded}");
 
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36")
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => return Json(json!({ "results": [], "error": e.to_string() })).into_response(),
-    };
-
     let mut results = Vec::new();
-    let mut last_err = String::from("Could not read YouTube search results right now.");
-    for _attempt in 0..2 {
-        let resp = match client
-            .get(&url)
-            .header("Accept-Language", "en-US,en;q=0.9")
-            .header("Cookie", "CONSENT=YES+cb.20210328-17-p0.en+FX+667")
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                last_err = format!("Search unreachable: {e}");
-                continue;
-            }
-        };
 
-        let html = match resp.text().await {
-            Ok(t) => t,
-            Err(e) => {
-                last_err = e.to_string();
-                continue;
-            }
-        };
-
-        let json_str = ["var ytInitialData = ", "window[\"ytInitialData\"] = ", "ytInitialData = "]
+    if let Ok(resp) = shared_search_client()
+        .get(&url)
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .header("Cookie", "CONSENT=YES+cb.20210328-17-p0.en+FX+667")
+        .send()
+        .await
+    {
+        if let Ok(html) = resp.text().await {
+            let json_str = [
+                "var ytInitialData = ",
+                "window[\"ytInitialData\"] = ",
+                "ytInitialData = ",
+            ]
             .iter()
             .find_map(|marker| {
                 let idx = html.find(marker)?;
@@ -1218,58 +1447,92 @@ async fn api_youtube_search(Query(query): Query<YouTubeSearchQuery>) -> impl Int
                 let end = rest.find(";</script>").or_else(|| rest.find(";\n"))?;
                 Some(&rest[..end])
             });
-
-        let Some(raw_json) = json_str else {
-            last_err = "Could not read YouTube search results right now.".to_string();
-            continue;
-        };
-
-        let Ok(parsed) = serde_json::from_str::<Value>(raw_json) else {
-            last_err = "YouTube search response format changed.".to_string();
-            continue;
-        };
-
-        let mut seen = std::collections::HashSet::new();
-        collect_yt_videos(&parsed, &mut results, &mut seen);
-        if !results.is_empty() {
-            return Json(json!({ "query": q, "results": results })).into_response();
+            if let Some(raw_json) = json_str {
+                if let Ok(parsed) = serde_json::from_str::<Value>(raw_json) {
+                    let mut seen = std::collections::HashSet::new();
+                    collect_yt_videos(&parsed, &mut results, &mut seen);
+                }
+            }
         }
     }
 
-    Json(json!({ "query": q, "results": results, "error": last_err })).into_response()
+    // Automatic reliable fallback via `yt-dlp ytsearch12:` if HTML scrape returned empty/consent page!
+    if results.is_empty() {
+        results = yt_stream::search_youtube_yt_dlp(q).await;
+    }
+
+    if !results.is_empty() {
+        return Json(json!({ "query": q, "results": results })).into_response();
+    }
+
+    Json(json!({
+        "query": q,
+        "results": results,
+        "error": "No videos found — try another search term or paste any YouTube link."
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
-struct YouTubeResolveQuery {
+struct YouTubeInfoQuery {
     id: String,
 }
 
-async fn api_youtube_resolve(Query(q): Query<YouTubeResolveQuery>) -> impl IntoResponse {
+async fn api_youtube_info(Query(q): Query<YouTubeInfoQuery>) -> impl IntoResponse {
     let vid = q.id.trim();
-    match yt_stream::resolve_youtube_stream(vid).await {
-        Ok(entry) => (
-            StatusCode::OK,
+    match yt_stream::resolve_youtube_video(vid, false).await {
+        Ok(entry) => {
+            let options: Vec<_> = entry.qualities.iter().map(|s| &s.option).collect();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "video_id": vid,
+                    "title": entry.title,
+                    "duration_sec": entry.duration_sec,
+                    "is_live": entry.is_live,
+                    "ffmpeg_available": yt_stream::ffmpeg_is_available(),
+                    "qualities": options,
+                    "stream_url": format!("/api/youtube/stream/{vid}")
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
             Json(json!({
-                "ok": true,
-                "video_id": vid,
-                "title": entry.title,
-                "stream_url": format!("/api/youtube/stream/{vid}")
+                "ok": false,
+                "error": e,
+                "ffmpeg_available": yt_stream::ffmpeg_is_available(),
+                "qualities": []
             })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "ok": false, "error": e })),
-        )
-            .into_response(),
     }
+}
+
+async fn api_youtube_resolve(Query(q): Query<YouTubeInfoQuery>) -> impl IntoResponse {
+    api_youtube_info(Query(q)).await
+}
+
+#[derive(Deserialize)]
+struct YouTubeStreamQuery {
+    q: Option<String>,
+    start: Option<f64>,
 }
 
 async fn api_youtube_stream(
     Path(id): Path<String>,
+    Query(query): Query<YouTubeStreamQuery>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    yt_stream::proxy_youtube_stream(id.trim(), &headers).await
+    yt_stream::proxy_youtube_stream(
+        id.trim(),
+        query.q.as_deref(),
+        query.start.unwrap_or(0.0),
+        &headers,
+    )
+    .await
 }
 
 async fn api_update_check() -> impl IntoResponse {
@@ -1284,7 +1547,11 @@ async fn api_update_apply(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     if !is_local_request(&headers, addr) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Host computer only" }))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Host computer only" })),
+        )
+            .into_response();
     }
     match updater::check_for_update().await {
         Ok(Some(info)) => match updater::apply_update(&info).await {
@@ -1294,10 +1561,18 @@ async fn api_update_apply(
                 "message": format!("Updated to v{}! Close and reopen KinoSync to launch the new version.", info.latest_version)
             }))
             .into_response(),
-            Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+            Err(e) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": e })),
+            )
+                .into_response(),
         },
         Ok(None) => Json(json!({ "ok": true, "message": format!("Already up to date (v{APP_VERSION}).") })).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
     }
 }
 
@@ -1307,11 +1582,15 @@ async fn api_shutdown(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     if !is_local_request(&headers, addr) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Host computer only" }))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Host computer only" })),
+        )
+            .into_response();
     }
     let notify = Arc::clone(&state.shutdown);
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
         notify.notify_waiters();
     });
     Json(json!({ "ok": true, "message": "KinoSync is shutting down cleanly." })).into_response()
@@ -1323,7 +1602,7 @@ async fn media_stream_raw(
     headers: HeaderMap,
 ) -> Response {
     let Some(entry) = state.hub.media_registry.get_host_file(&token) else {
-        return (StatusCode::NOT_FOUND, "Stream token expired").into_response();
+        return (StatusCode::NOT_FOUND, "Stream link expired").into_response();
     };
     serve_range_file(&entry.disk_path, &entry.mime_type, &headers, None).await
 }
@@ -1334,7 +1613,7 @@ async fn media_download_raw(
     headers: HeaderMap,
 ) -> Response {
     let Some(entry) = state.hub.media_registry.get_host_file(&token) else {
-        return (StatusCode::NOT_FOUND, "Download token expired").into_response();
+        return (StatusCode::NOT_FOUND, "Download link expired").into_response();
     };
     serve_range_file(
         &entry.disk_path,
@@ -1357,10 +1636,16 @@ async fn media_stream_remux(
     Query(q): Query<RemuxQuery>,
 ) -> Response {
     let Some(entry) = state.hub.media_registry.get_host_file(&token) else {
-        return (StatusCode::NOT_FOUND, "Stream token expired").into_response();
+        return (StatusCode::NOT_FOUND, "Stream link expired").into_response();
     };
     let quality = q.quality.as_deref().unwrap_or("native");
-    stream_ffmpeg_remux(&entry.disk_path, q.start.unwrap_or(0.0), quality).await
+    stream_ffmpeg_remux(
+        &entry.disk_path,
+        q.start.unwrap_or(0.0),
+        quality,
+        entry.needs_video_transcode,
+    )
+    .await
 }
 
 async fn media_extract_sub(
@@ -1368,7 +1653,7 @@ async fn media_extract_sub(
     Path((token, idx)): Path<(String, usize)>,
 ) -> Response {
     let Some(entry) = state.hub.media_registry.get_host_file(&token) else {
-        return (StatusCode::NOT_FOUND, "Stream token expired").into_response();
+        return (StatusCode::NOT_FOUND, "Stream link expired").into_response();
     };
     match extract_mkv_subtitle_vtt(&entry.disk_path, idx).await {
         Ok(vtt) => Response::builder()
@@ -1427,10 +1712,19 @@ async fn ws_handler(
     let color = q
         .color
         .filter(|s| s.starts_with('#') && s.len() <= 9)
-        .unwrap_or_else(|| if is_local { "#E5A93C".to_string() } else { "#34D399".to_string() });
+        .unwrap_or_else(|| if is_local { "#e8a849".to_string() } else { "#34d399".to_string() });
 
     ws.on_upgrade(move |socket| {
-        handle_ws_connection(socket, state, slug, user_id, display_name, color, is_local, ip_hash)
+        handle_ws_connection(
+            socket,
+            state,
+            slug,
+            user_id,
+            display_name,
+            color,
+            is_local,
+            ip_hash,
+        )
     })
 }
 
@@ -1445,11 +1739,30 @@ async fn handle_ws_connection(
     is_local: bool,
     ip_hash: String,
 ) {
+    let conn_id = next_connection_id();
     let room_arc = state.hub.get_or_create_room(&slug).await;
     let (mut ws_tx, mut ws_rx) = socket.split();
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
-    // Check ban & knock-to-join gate
-    let (room_id, mut rx, knocked) = {
+    // Load saved profile off Tokio async worker before acquiring room write lock
+    let saved_prof = {
+        let db = state.hub.db.clone();
+        let uid = user_id.clone();
+        tokio::task::spawn_blocking(move || db.get_profile_by_user_id(&uid).ok().flatten())
+            .await
+            .ok()
+            .flatten()
+    };
+    let saved_avatar_rev = if let Some(ref data) = saved_prof
+        .as_ref()
+        .and_then(|p| p.avatar_data_url.clone())
+    {
+        cache_avatar_from_data_url(&user_id, data).await
+    } else {
+        None
+    };
+
+    let (room_id, mut rx, knocked, _knock_shutdown_hold) = {
         let mut r = room_arc.write().await;
         if !is_local && state.hub.db.is_banned(&r.id, &user_id, Some(&ip_hash)) {
             let _ = ws_tx
@@ -1478,25 +1791,43 @@ async fn handle_ws_connection(
                 },
             );
             r.broadcast_snapshot();
-            (r.id.clone(), r.tx.subscribe(), true)
+            (r.id.clone(), r.tx.subscribe(), true, Some(shutdown_tx))
         } else {
+            // Proactively close any superseded zombie socket for this user_id!
+            if let Some((_, old_shutdown)) = r.active_conns.insert(user_id.clone(), (conn_id, shutdown_tx)) {
+                let _ = old_shutdown.send(());
+            }
+
+            let prev_live = r.participants.get(&user_id).cloned();
+            let prev_disconnected = r.disconnected_peers.remove(&user_id);
+
             let role = if is_local || r.participants.is_empty() {
                 RoomRole::Host
+            } else if let Some(ref existing) = prev_live {
+                existing.role
             } else {
                 RoomRole::Member
             };
-            let seat = if !r.seats_locked {
+
+            // Preserve their exact previous seat on reconnect if still free!
+            let preferred_seat = prev_live
+                .as_ref()
+                .and_then(|p| p.seat_index)
+                .or_else(|| prev_disconnected.as_ref().and_then(|d| d.seat_index));
+            let seat = if let Some(idx) = preferred_seat {
+                if r.seat_is_free(idx, &user_id) {
+                    Some(idx)
+                } else if !r.seats_locked {
+                    r.first_free_seat()
+                } else {
+                    None
+                }
+            } else if !r.seats_locked {
                 r.first_free_seat()
             } else {
                 None
             };
-            let prev_disconnected = r.disconnected_peers.remove(&user_id);
-            let saved_prof = state
-                .hub
-                .db
-                .get_profile_by_user_id(&user_id)
-                .ok()
-                .flatten();
+
             let final_name = if display_name.starts_with("Viewer ") {
                 saved_prof
                     .as_ref()
@@ -1511,37 +1842,39 @@ async fn handle_ws_connection(
                 .map(|p| p.avatar_color.clone())
                 .filter(|c| !c.is_empty())
                 .unwrap_or_else(|| avatar_color.clone());
-            let carried_avatar = prev_disconnected
-                .as_ref()
-                .and_then(|d| d.avatar_data_url.clone())
-                .or_else(|| saved_prof.as_ref().and_then(|p| p.avatar_data_url.clone()));
+            let final_avatar_rev = saved_avatar_rev
+                .or_else(|| prev_live.as_ref().and_then(|p| p.avatar_rev.clone()))
+                .or_else(|| prev_disconnected.as_ref().and_then(|d| d.avatar_rev.clone()));
             let final_status = saved_prof
                 .as_ref()
                 .map(|p| p.status_text.clone())
                 .unwrap_or_default();
-            r.participants.insert(
-                user_id.clone(),
-                Participant {
-                    user_id: user_id.clone(),
-                    display_name: final_name.clone(),
-                    avatar_color: final_color,
-                    avatar_data_url: carried_avatar,
-                    status_text: final_status,
-                    role,
-                    seat_index: seat,
-                    mic_muted: true,
-                    cam_on: false,
-                    deafened: false,
-                    screen_sharing: false,
-                    is_buffering: false,
-                    ready_for_countdown: false,
-                    rtt_ms: 0,
-                    local_file: None,
-                    ip_hash: Some(ip_hash.clone()),
-                },
-            );
+
+            let participant = Participant {
+                user_id: user_id.clone(),
+                display_name: final_name.clone(),
+                avatar_color: final_color,
+                avatar_rev: final_avatar_rev,
+                status_text: final_status,
+                role,
+                seat_index: seat,
+                mic_muted: prev_live.as_ref().map(|p| p.mic_muted).unwrap_or(true),
+                cam_on: prev_live.as_ref().map(|p| p.cam_on).unwrap_or(false),
+                deafened: prev_live.as_ref().map(|p| p.deafened).unwrap_or(false),
+                screen_sharing: false,
+                is_buffering: false,
+                rtt_ms: 0,
+                local_file: prev_live.as_ref().and_then(|p| p.local_file.clone()),
+                ip_hash: Some(ip_hash.clone()),
+                is_local,
+                conn_id,
+            };
+
+            r.participants.insert(user_id.clone(), participant.clone());
+            r.bump_version();
             let rx = r.tx.subscribe();
             let snap = r.snapshot();
+
             let _ = ws_tx
                 .send(Message::Text(
                     json!({
@@ -1551,19 +1884,23 @@ async fn handle_ws_connection(
                         "room": snap,
                         "chat": state.hub.get_recent_chat(&r.id, None),
                         "queue": state.hub.get_queue(&r.id),
-                        "drops": state.hub.media_registry.list_room_drops(&slug),
                         "tunnel_url": state.tunnel.current_url()
                     })
                     .to_string()
                     .into(),
                 ))
                 .await;
+
+            // Include full slim Participant in `peer_joined` so peers never miss joiners!
             r.broadcast_except(
                 &user_id,
                 &json!({
                     "type": "peer_joined",
+                    "state_version": r.state_version,
                     "user_id": user_id,
-                    "display_name": display_name,
+                    "display_name": final_name,
+                    "participant": participant,
+                    "file_match": r.compute_file_match(),
                     "reconnected": prev_disconnected.is_some()
                 }),
             );
@@ -1573,12 +1910,11 @@ async fn handle_ws_connection(
                     &json!({
                         "type": "toast",
                         "level": "ok",
-                        "message": format!("{display_name} is back online!")
+                        "message": format!("{final_name} is back online!")
                     }),
                 );
             }
-            r.broadcast_snapshot();
-            (r.id.clone(), rx, false)
+            (r.id.clone(), rx, false, None)
         }
     };
 
@@ -1593,52 +1929,145 @@ async fn handle_ws_connection(
                 .into(),
             ))
             .await;
+    } else {
+        state
+            .tunnel
+            .set_remote_viewers(state.hub.remote_connected_viewers().await);
     }
 
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Message>(128);
+    // Priority channels: control/pong/sync NEVER wait behind chat or bulk updates!
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Message>(64);
+    let (bulk_tx, mut bulk_rx) = mpsc::channel::<Message>(64);
+    let (write_dead_tx, mut write_dead_rx) = oneshot::channel::<()>();
+
     let uid_for_fwd = user_id.clone();
+    let room_for_resync = Arc::clone(&room_arc);
     let fwd_task = tokio::spawn(async move {
-        while let Ok(bcast) = rx.recv().await {
-            if let Some(ref ex) = bcast.exclude_user_id {
-                if ex == &uid_for_fwd {
-                    continue;
+        let mut needs_resync = false;
+        loop {
+            if needs_resync {
+                let snap = room_for_resync.read().await.snapshot();
+                let msg = Message::Text(
+                    json!({ "type": "room_state", "room": snap })
+                        .to_string()
+                        .into(),
+                );
+                match ctrl_tx.try_send(msg) {
+                    Ok(()) => needs_resync = false,
+                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                    Err(mpsc::error::TrySendError::Full(_)) => {}
                 }
             }
-            if let Some(ref target) = bcast.target_user_id {
-                if target != &uid_for_fwd {
-                    continue;
+
+            let recv_res = if needs_resync {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => continue,
+                    res = rx.recv() => res,
                 }
-            }
-            if out_tx.send(Message::Text(bcast.payload.into())).await.is_err() {
-                break;
+            } else {
+                rx.recv().await
+            };
+
+            match recv_res {
+                Ok(bcast) => {
+                    if let Some(ref ex) = bcast.exclude_user_id {
+                        if ex == &uid_for_fwd {
+                            continue;
+                        }
+                    }
+                    if let Some(ref target) = bcast.target_user_id {
+                        if target != &uid_for_fwd {
+                            continue;
+                        }
+                    }
+                    let msg = Message::Text(bcast.payload.into());
+                    if bcast.high_priority {
+                        match ctrl_tx.try_send(msg) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                            Err(mpsc::error::TrySendError::Full(_)) => needs_resync = true,
+                        }
+                    } else {
+                        match bulk_tx.try_send(msg) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                            // Never block fwd_task on slow TCP writes — coalesce into a single slim resync!
+                            Err(mpsc::error::TrySendError::Full(_)) => needs_resync = true,
+                        }
+                    }
+                }
+                Err(RecvError::Lagged(_)) => {
+                    // Gracefully recover from slow-client lag instead of killing the push loop!
+                    needs_resync = true;
+                }
+                Err(RecvError::Closed) => break,
             }
         }
     });
 
+    // Write task with 20s per-send timeout & biased priority select (control > bulk > 15s keepalive ping)
     let write_task = tokio::spawn(async move {
-        let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(20));
+        let mut keepalive = tokio::time::interval(Duration::from_secs(15));
         keepalive.tick().await;
         loop {
-            tokio::select! {
-                maybe_msg = out_rx.recv() => {
-                    let Some(msg) = maybe_msg else { break; };
-                    if ws_tx.send(msg).await.is_err() {
-                        break;
+            let next_msg = tokio::select! {
+                biased;
+                maybe_ctrl = ctrl_rx.recv() => {
+                    match maybe_ctrl {
+                        Some(m) => m,
+                        None => break,
+                    }
+                }
+                maybe_bulk = bulk_rx.recv() => {
+                    match maybe_bulk {
+                        Some(m) => m,
+                        None => break,
                     }
                 }
                 _ = keepalive.tick() => {
-                    // Native WebSocket Ping keeps Cloudflare proxies from dropping idle connections!
-                    if ws_tx.send(Message::Ping(bytes::Bytes::from_static(b"ks"))).await.is_err() {
-                        break;
+                    Message::Ping(bytes::Bytes::from_static(b"ks"))
+                }
+            };
+
+            match tokio::time::timeout(Duration::from_secs(20), ws_tx.send(next_msg)).await {
+                Ok(Ok(())) => {}
+                _ => break, // Stalled TCP write or closed socket -> tear down cleanly!
+            }
+        }
+        let _ = write_dead_tx.send(());
+    });
+
+    // Read loop with 45s idle/pong watchdog + write_task liveness + superseded-connection shutdown!
+    let mut last_rtt_broadcast_at = Instant::now() - Duration::from_secs(30);
+    let mut last_broadcast_rtt: u32 = 0;
+    let mut shutdown_armed = !knocked;
+
+    loop {
+        let next = tokio::select! {
+            _ = &mut write_dead_rx => break,
+            res = &mut shutdown_rx, if shutdown_armed => {
+                match res {
+                    Ok(()) => break,
+                    Err(_) => {
+                        shutdown_armed = false;
+                        continue;
                     }
                 }
             }
-        }
-    });
+            res = tokio::time::timeout(Duration::from_secs(45), ws_rx.next()) => {
+                match res {
+                    Ok(Some(Ok(msg))) => msg,
+                    _ => break, // 45s silent/half-open timeout or socket close!
+                }
+            }
+        };
 
-    while let Some(Ok(msg)) = ws_rx.next().await {
-        match msg {
+        match next {
             Message::Text(txt) => {
+                // Reject ALL room events from unapproved knock-waiting sockets!
+                if knocked {
+                    continue;
+                }
                 if let Ok(val) = serde_json::from_str::<Value>(&txt) {
                     let should_close = handle_client_event(
                         &state,
@@ -1648,6 +2077,8 @@ async fn handle_ws_connection(
                         &user_id,
                         &ip_hash,
                         is_local,
+                        &mut last_rtt_broadcast_at,
+                        &mut last_broadcast_rtt,
                         val,
                     )
                     .await;
@@ -1655,6 +2086,9 @@ async fn handle_ws_connection(
                         break;
                     }
                 }
+            }
+            Message::Pong(_) | Message::Ping(_) => {
+                // Activity received — 45s watchdog automatically reset!
             }
             Message::Close(_) => break,
             _ => {}
@@ -1665,8 +2099,11 @@ async fn handle_ws_connection(
     write_task.abort();
     state
         .hub
-        .handle_participant_disconnect(&slug, &user_id)
+        .handle_participant_disconnect(&slug, &user_id, conn_id)
         .await;
+    state
+        .tunnel
+        .set_remote_viewers(state.hub.remote_connected_viewers().await);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1678,6 +2115,8 @@ async fn handle_client_event(
     user_id: &str,
     _ip_hash: &str,
     is_local: bool,
+    last_rtt_broadcast_at: &mut Instant,
+    last_broadcast_rtt: &mut u32,
     val: Value,
 ) -> bool {
     let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -1688,22 +2127,30 @@ async fn handle_client_event(
             let client_ts = val.get("client_ts").and_then(|v| v.as_i64()).unwrap_or(0);
             let rtt = val.get("last_rtt_ms").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             let mut r = room_arc.write().await;
-            let mut rtt_updated = false;
+            let mut should_broadcast_rtt = false;
             if let Some(p) = r.participants.get_mut(user_id) {
                 if rtt > 0 {
                     p.rtt_ms = rtt;
-                    rtt_updated = true;
+                    // Throttle peer_rtt broadcasts to at most once every 15s (and only on meaningful delta > 20ms)
+                    if last_rtt_broadcast_at.elapsed() >= Duration::from_secs(15)
+                        && rtt.abs_diff(*last_broadcast_rtt) >= 20
+                    {
+                        *last_rtt_broadcast_at = Instant::now();
+                        *last_broadcast_rtt = rtt;
+                        should_broadcast_rtt = true;
+                    }
                 }
             }
-            r.send_to_user(
+            r.send_to_user_priority(
                 user_id,
                 &json!({
                     "type": "pong",
                     "client_ts": client_ts,
                     "server_ts": now_ms
                 }),
+                true,
             );
-            if rtt_updated {
+            if should_broadcast_rtt {
                 r.broadcast_json(&json!({
                     "type": "peer_rtt",
                     "user_id": user_id,
@@ -1712,86 +2159,198 @@ async fn handle_client_event(
             }
         }
 
-        // Media Playback Sync (Play / Pause / Seek / Rate / Load)
-        "sync_control" => {
-            let mut r = room_arc.write().await;
-            if !r.can_control_media(user_id) {
-                r.send_to_user(
-                    user_id,
-                    &json!({ "type": "toast", "level": "warn", "message": "Playback controls are locked to Host/Mods. Use Request Pause!" }),
-                );
-                return false;
-            }
-            let action = val.get("action").and_then(|v| v.as_str()).unwrap_or("");
-            let pos = val
-                .get("position_sec")
-                .and_then(|v| v.as_f64())
-                .unwrap_or_else(|| r.media.computed_position(now_ms));
-
-            match action {
-                "play" => {
-                    r.media.playing = true;
-                    r.media.position_sec = pos.max(0.0);
-                    r.media.state_updated_at_ms = now_ms;
-                    r.break_ends_at_ms = None;
-                    r.break_label = None;
-                }
-                "pause" => {
-                    r.media.playing = false;
-                    r.media.position_sec = pos.max(0.0);
-                    r.media.state_updated_at_ms = now_ms;
-                }
-                "seek" => {
-                    r.media.position_sec = pos.max(0.0);
-                    r.media.state_updated_at_ms = now_ms;
-                }
-                "rate" => {
-                    let rate = val.get("playback_rate").and_then(|v| v.as_f64()).unwrap_or(1.0);
-                    r.media.position_sec = r.media.computed_position(now_ms);
-                    r.media.playback_rate = rate.clamp(0.25, 3.0);
-                    r.media.state_updated_at_ms = now_ms;
-                }
-                _ => {}
-            }
-
-            if let Some(dur) = val.get("duration_sec").and_then(|v| v.as_f64()) {
-                if dur > 0.0 {
-                    r.media.duration_sec = dur;
-                }
-            }
-
-            let actor = r
-                .participants
-                .get(user_id)
-                .map(|p| p.display_name.clone())
-                .unwrap_or_else(|| "Someone".to_string());
-
-            let _ = state.hub.persist_checkpoint(&r, r.media.position_sec);
-
-            r.broadcast_json(&json!({
-                "type": "sync_event",
-                "action": action,
-                "actor": actor,
-                "actor_id": user_id,
-                "playing": r.media.playing,
-                "position_sec": r.media.position_sec,
-                "playback_rate": r.media.playback_rate,
-                "server_time_ms": now_ms
-            }));
-        }
-
-        "checkpoint" => {
+        "resync_request" => {
             let r = room_arc.read().await;
-            let pos = val
-                .get("position_sec")
-                .and_then(|v| v.as_f64())
-                .unwrap_or_else(|| r.media.computed_position(now_ms));
-            let _ = state.hub.persist_checkpoint(&r, pos);
+            r.send_to_user_priority(
+                user_id,
+                &json!({
+                    "type": "room_state",
+                    "room": r.snapshot()
+                }),
+                true,
+            );
         }
 
-        // Twin-Play Local Movie File Selection & Verification
+        // Media Playback Sync (Play / Pause / Seek / Rate)
+        "sync_control" => {
+            let checkpoint_payload = {
+                let mut r = room_arc.write().await;
+                if !r.can_control_media(user_id) {
+                    r.send_to_user(
+                        user_id,
+                        &json!({ "type": "toast", "level": "warn", "message": "Playback controls are set to Host/Mods only." }),
+                    );
+                    return false;
+                }
+                let action = val.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                let pos = val
+                    .get("position_sec")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or_else(|| r.media.computed_position(now_ms));
+
+                match action {
+                    "play" => {
+                        r.media.playing = true;
+                        r.clear_buffer_hold();
+                        r.media.position_sec = pos.max(0.0);
+                        r.media.state_updated_at_ms = now_ms;
+                    }
+                    "pause" => {
+                        r.media.playing = false;
+                        r.clear_buffer_hold();
+                        r.media.position_sec = pos.max(0.0);
+                        r.media.state_updated_at_ms = now_ms;
+                    }
+                    "seek" => {
+                        r.media.position_sec = pos.max(0.0);
+                        r.media.state_updated_at_ms = now_ms;
+                    }
+                    "rate" => {
+                        let rate = val.get("playback_rate").and_then(|v| v.as_f64()).unwrap_or(1.0);
+                        r.media.position_sec = r.media.computed_position(now_ms);
+                        r.media.playback_rate = rate.clamp(0.25, 3.0);
+                        r.media.state_updated_at_ms = now_ms;
+                    }
+                    _ => {}
+                }
+
+                if let Some(dur) = val.get("duration_sec").and_then(|v| v.as_f64()) {
+                    if dur > 0.0 {
+                        r.media.duration_sec = dur;
+                    }
+                }
+
+                let actor = r
+                    .participants
+                    .get(user_id)
+                    .map(|p| p.display_name.clone())
+                    .unwrap_or_else(|| "Someone".to_string());
+
+                // Broadcast high-priority sync event FIRST before offloading SQLite checkpoint off Tokio worker!
+                r.broadcast_high_priority(&json!({
+                    "type": "sync_event",
+                    "action": action,
+                    "actor": actor,
+                    "actor_id": user_id,
+                    "playing": r.media.playing,
+                    "paused_for_buffering": r.media.paused_for_buffering,
+                    "position_sec": r.media.position_sec,
+                    "playback_rate": r.media.playback_rate,
+                    "server_time_ms": now_ms
+                }));
+
+                if r.media.media_key.is_empty() && r.media.title.is_empty() {
+                    None
+                } else {
+                    let key = if r.media.media_key.is_empty() {
+                        format!("title:{}", r.media.title.to_lowercase())
+                    } else {
+                        r.media.media_key.clone()
+                    };
+                    Some((
+                        key,
+                        if r.media.title.is_empty() {
+                            "Untitled Media".to_string()
+                        } else {
+                            r.media.title.clone()
+                        },
+                        r.media.active_app.clone(),
+                        r.media.file_hash.clone(),
+                        r.media.duration_sec,
+                        r.media.position_sec,
+                        r.media
+                            .host_media_info
+                            .as_ref()
+                            .map(|m| m.disk_path.to_string_lossy().to_string()),
+                        r.slug.clone(),
+                        r.participants
+                            .values()
+                            .map(|p| p.display_name.clone())
+                            .collect::<Vec<_>>(),
+                    ))
+                }
+            };
+
+            if let Some((key, title, app, file_hash, dur, pos, local_path, room_slug, partners)) = checkpoint_payload {
+                let db = state.hub.db.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _ = db.upsert_watch_checkpoint(
+                        file_hash.as_deref(),
+                        &key,
+                        &title,
+                        &app,
+                        dur,
+                        pos,
+                        local_path.as_deref(),
+                        &room_slug,
+                        &partners,
+                    );
+                });
+            }
+        }
+
+        // Offload SQLite checkpoint persistence onto spawn_blocking so Tokio workers never stall!
+        "checkpoint" => {
+            let (media_key, title, app, file_hash, dur, local_path, room_slug, partners, pos) = {
+                let r = room_arc.read().await;
+                let pos = val
+                    .get("position_sec")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or_else(|| r.media.computed_position(now_ms));
+                if r.media.media_key.is_empty() && r.media.title.is_empty() {
+                    return false;
+                }
+                let key = if r.media.media_key.is_empty() {
+                    format!("title:{}", r.media.title.to_lowercase())
+                } else {
+                    r.media.media_key.clone()
+                };
+                (
+                    key,
+                    if r.media.title.is_empty() {
+                        "Untitled Media".to_string()
+                    } else {
+                        r.media.title.clone()
+                    },
+                    r.media.active_app.clone(),
+                    r.media.file_hash.clone(),
+                    r.media.duration_sec,
+                    r.media
+                        .host_media_info
+                        .as_ref()
+                        .map(|m| m.disk_path.to_string_lossy().to_string()),
+                    r.slug.clone(),
+                    r.participants
+                        .values()
+                        .map(|p| p.display_name.clone())
+                        .collect::<Vec<_>>(),
+                    pos,
+                )
+            };
+            let db = state.hub.db.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = db.upsert_watch_checkpoint(
+                    file_hash.as_deref(),
+                    &media_key,
+                    &title,
+                    &app,
+                    dur,
+                    pos,
+                    local_path.as_deref(),
+                    &room_slug,
+                    &partners,
+                );
+            });
+        }
+
+        // Twin-Play & Hybrid Source Binding (local_file | direct_url | host_stream | downloaded_local)
         "local_file_loaded" => {
             let mut r = room_arc.write().await;
+            let source_kind = val
+                .get("source_kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("local_file")
+                .to_string();
             let info = LocalFileInfo {
                 file_name: val
                     .get("file_name")
@@ -1810,10 +2369,10 @@ async fn handle_client_event(
                     .get("audio_warning")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string()),
+                source_kind,
             };
 
-            if r.media.title.is_empty() || r.media.active_app == "twin_play" {
-                r.media.active_app = "twin_play".to_string();
+            if r.media.title.is_empty() && r.media.active_app == "twin_play" {
                 r.media.title = info.file_name.clone();
                 r.media.media_key = format!("file:{}", info.file_name.to_lowercase());
                 if !info.file_hash.is_empty() {
@@ -1822,63 +2381,151 @@ async fn handle_client_event(
                 if info.duration_sec > 0.0 {
                     r.media.duration_sec = info.duration_sec;
                 }
+            } else if r.media.duration_sec <= 0.0 && info.duration_sec > 0.0 {
+                r.media.duration_sec = info.duration_sec;
             }
 
             if let Some(p) = r.participants.get_mut(user_id) {
                 p.local_file = Some(info.clone());
             }
 
-            // Look up saved Watch Vault resume point!
-            if let Ok(Some(resume)) = state
-                .hub
-                .db
-                .find_resume_point(Some(&info.file_hash), Some(&format!("file:{}", info.file_name.to_lowercase())))
-            {
-                if resume.position_sec > 5.0 {
-                    r.broadcast_json(&json!({
-                        "type": "resume_available",
-                        "entry": resume
-                    }));
+            // Look up Watch Vault resume point!
+            if !info.file_hash.is_empty() || !info.file_name.is_empty() {
+                if let Ok(Some(resume)) = state.hub.db.find_resume_point(
+                    if info.file_hash.is_empty() {
+                        None
+                    } else {
+                        Some(info.file_hash.as_str())
+                    },
+                    Some(&format!("file:{}", info.file_name.to_lowercase())),
+                ) {
+                    if resume.position_sec > 5.0 {
+                        r.broadcast_json(&json!({
+                            "type": "resume_available",
+                            "entry": resume
+                        }));
+                    }
                 }
             }
-            r.broadcast_snapshot();
+
+            let file_match = r.compute_file_match();
+            let mut delta = serde_json::Map::new();
+            delta.insert("user_id".into(), json!(user_id));
+            delta.insert("local_file".into(), json!(info));
+            delta.insert("file_match".into(), json!(file_match));
+            delta.insert("media_title".into(), json!(r.media.title));
+            delta.insert("media_duration".into(), json!(r.media.duration_sec));
+            r.broadcast_delta("source_delta", delta);
         }
 
-        // Buffer-Hold ("Wait for Everyone")
+        // Hardened Buffer-Hold ("Wait for Everyone") State Machine
+        // - Anti-thrash 10s per-peer cooldown
+        // - Explicit high-priority sync_event on BOTH hold and auto-resume
+        // - Monotonic buffer_hold_nonce guards the 15s failsafe timer against stale unpauses
         "buffering_state" => {
             let buffering = val.get("buffering").and_then(|v| v.as_bool()).unwrap_or(false);
             let mut r = room_arc.write().await;
-            let mut name = String::new();
-            if let Some(p) = r.participants.get_mut(user_id) {
+            let name = if let Some(p) = r.participants.get_mut(user_id) {
                 p.is_buffering = buffering;
-                name = p.display_name.clone();
-            }
-            if buffering && r.media.playing {
+                p.display_name.clone()
+            } else {
+                return false;
+            };
+
+            // Emit tiny presence delta for seat buffering spinner
+            let mut pdelta = serde_json::Map::new();
+            pdelta.insert("user_id".into(), json!(user_id));
+            pdelta.insert("is_buffering".into(), json!(buffering));
+            r.broadcast_delta("presence_delta", pdelta);
+
+            if buffering && r.media.playing && r.participants.len() > 1 && can_trigger_buffer_hold(&r, user_id) {
+                r.last_buffer_hold_by_user.insert(user_id.to_string(), Instant::now());
                 let pos = r.media.computed_position(now_ms);
                 r.media.playing = false;
+                r.media.paused_for_buffering = true;
+                r.media.buffering_by = Some(name.clone());
                 r.media.position_sec = pos;
                 r.media.state_updated_at_ms = now_ms;
-                r.broadcast_json(&json!({
-                    "type": "toast",
-                    "level": "info",
-                    "message": format!("Holding playback while {name} buffers…")
+                r.buffer_hold_nonce = r.buffer_hold_nonce.wrapping_add(1);
+                let my_nonce = r.buffer_hold_nonce;
+
+                r.broadcast_high_priority(&json!({
+                    "type": "sync_event",
+                    "action": "buffer_hold",
+                    "actor": name,
+                    "actor_id": user_id,
+                    "playing": false,
+                    "paused_for_buffering": true,
+                    "buffering_by": r.media.buffering_by,
+                    "position_sec": pos,
+                    "playback_rate": r.media.playback_rate,
+                    "server_time_ms": now_ms
                 }));
+
+                // 15s failsafe auto-resume guarded by monotonic buffer_hold_nonce!
+                let room_clone = Arc::clone(room_arc);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    let mut rr = room_clone.write().await;
+                    if rr.media.paused_for_buffering && rr.buffer_hold_nonce == my_nonce {
+                        let t_now = Utc::now().timestamp_millis();
+                        for p in rr.participants.values_mut() {
+                            p.is_buffering = false;
+                        }
+                        rr.media.playing = true;
+                        rr.clear_buffer_hold();
+                        rr.media.state_updated_at_ms = t_now;
+                        rr.broadcast_high_priority(&json!({
+                            "type": "sync_event",
+                            "action": "buffer_resume",
+                            "actor": "Auto-resume",
+                            "actor_id": "",
+                            "playing": true,
+                            "paused_for_buffering": false,
+                            "buffering_by": null,
+                            "position_sec": rr.media.position_sec,
+                            "playback_rate": rr.media.playback_rate,
+                            "server_time_ms": t_now
+                        }));
+                    }
+                });
+            } else if !buffering && r.media.paused_for_buffering {
+                let still_buffering = r.participants.values().find(|p| p.is_buffering).map(|p| p.display_name.clone());
+                if still_buffering.is_none() {
+                    r.media.playing = true;
+                    r.clear_buffer_hold();
+                    r.media.state_updated_at_ms = now_ms;
+                    r.broadcast_high_priority(&json!({
+                        "type": "sync_event",
+                        "action": "buffer_resume",
+                        "actor": name,
+                        "actor_id": user_id,
+                        "playing": true,
+                        "paused_for_buffering": false,
+                        "buffering_by": null,
+                        "position_sec": r.media.position_sec,
+                        "playback_rate": r.media.playback_rate,
+                        "server_time_ms": now_ms
+                    }));
+                } else {
+                    r.media.buffering_by = still_buffering;
+                }
             }
-            r.broadcast_snapshot();
         }
 
-        // Shared Subtitles (.srt/.vtt) + Live Timing Offset
+        // Shared Subtitles (.srt/.vtt) — stored server-side & served via HTTP /subtitle.vtt!
         "subtitle_share" => {
             let mut r = room_arc.write().await;
             r.media.subtitle_name = val
                 .get("name")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
-            r.media.subtitle_vtt = val
+            r.subtitle_vtt = val
                 .get("vtt")
                 .and_then(|v| v.as_str())
                 .filter(|s| s.len() < 1_500_000)
                 .map(|s| s.to_string());
+            r.media.subtitle_rev = r.media.subtitle_rev.saturating_add(1);
             r.media.subtitle_offset_sec = val
                 .get("offset_sec")
                 .and_then(|v| v.as_f64())
@@ -1899,25 +2546,21 @@ async fn handle_client_event(
             }));
         }
 
-        // App Launcher Switcher (All 11 Non-Game Kosmi Apps!)
+        // Clean 3-Activity Switcher ("twin_play" | "web_player" | "screen_share")
         "switch_app" => {
-            let app = val
+            let raw_app = val
                 .get("app")
                 .and_then(|v| v.as_str())
-                .unwrap_or("twin_play")
-                .to_string();
+                .unwrap_or("twin_play");
+            let app = match raw_app {
+                "web_player" | "screen_share" | "twin_play" => raw_app.to_string(),
+                _ => "twin_play".to_string(),
+            };
             let mut r = room_arc.write().await;
             if !r.can_control_media(user_id) {
                 return false;
             }
-            // Terminate Virtual Browser immediately if switching away (Zero Idle RAM!)
-            if app != "virtual_browser" {
-                if let Some(vb) = r.vbrowser.take() {
-                    tokio::spawn(async move {
-                        vb.stop().await;
-                    });
-                }
-            }
+            r.clear_buffer_hold();
             r.media.active_app = app.clone();
             if let Some(url) = val.get("url").and_then(|v| v.as_str()) {
                 r.media.media_url = url.to_string();
@@ -1926,7 +2569,7 @@ async fn handle_client_event(
                 } else {
                     format!("url:{url}")
                 };
-            } else if app == "twin_play" || app == "lounge" || app == "whiteboard" || app == "screen_share" || app == "coworking" || app == "files" {
+            } else if app == "twin_play" || app == "screen_share" {
                 r.media.media_url.clear();
                 r.media.playing = false;
             }
@@ -1936,7 +2579,7 @@ async fn handle_client_event(
                 r.media.title.clear();
                 r.media.media_key.clear();
             }
-            if app == "web_player" || app == "iptv" || app == "jukebox" || app == "host_stream" {
+            if app == "web_player" {
                 r.media.playing = val.get("autoplay").and_then(|v| v.as_bool()).unwrap_or(false);
                 r.media.position_sec = 0.0;
                 r.media.state_updated_at_ms = now_ms;
@@ -1944,139 +2587,24 @@ async fn handle_client_event(
             r.broadcast_snapshot();
         }
 
-        // Virtual Browser (On-Demand Chromium CDP Co-Browsing!)
+        // Legacy virtual browser request -> gracefully guide users to Screen Share (with real audio!)
         "vbrowser_start" => {
-            let start_url = val
-                .get("url")
-                .and_then(|v| v.as_str())
-                .unwrap_or("https://www.youtube.com")
-                .to_string();
-            {
-                let mut r = room_arc.write().await;
-                if let Some(old) = r.vbrowser.take() {
-                    tokio::spawn(async move { old.stop().await });
-                }
-                r.media.active_app = "virtual_browser".to_string();
-                r.media.vbrowser_url = start_url.clone();
-            }
-            if VirtualBrowserSession::find_browser_binary().is_none() {
-                let r = room_arc.read().await;
-                r.broadcast_json(&json!({
+            let r = room_arc.read().await;
+            r.send_to_user(
+                user_id,
+                &json!({
                     "type": "toast",
                     "level": "info",
-                    "message": "Setting up Shared Browser for the first time (automatic, takes a few seconds)…"
-                }));
-            }
-            match VirtualBrowserSession::start(start_url).await {
-                Ok(sess) => {
-                    let mut frame_rx = sess.subscribe();
-                    let room_for_frames = Arc::clone(room_arc);
-                    {
-                        let mut r = room_arc.write().await;
-                        r.vbrowser = Some(sess);
-                        r.broadcast_snapshot();
-                    }
-                    tokio::spawn(async move {
-                        while let Ok(frame) = frame_rx.recv().await {
-                            let r = room_for_frames.read().await;
-                            if r.vbrowser.is_none() {
-                                break;
-                            }
-                            if frame.privacy_shield {
-                                // Send live frame ONLY to Host; send shield placeholder to guests!
-                                for p in r.participants.values() {
-                                    if p.role == RoomRole::Host {
-                                        r.send_to_user(
-                                            &p.user_id,
-                                            &json!({
-                                                "type": "vbrowser_frame",
-                                                "data_b64": frame.data_b64,
-                                                "url": frame.url,
-                                                "privacy_shield": true
-                                            }),
-                                        );
-                                    } else {
-                                        r.send_to_user(
-                                            &p.user_id,
-                                            &json!({
-                                                "type": "vbrowser_frame",
-                                                "data_b64": "",
-                                                "url": "Protected login screen",
-                                                "privacy_shield": true
-                                            }),
-                                        );
-                                    }
-                                }
-                            } else {
-                                r.broadcast_json(&json!({
-                                    "type": "vbrowser_frame",
-                                    "data_b64": frame.data_b64,
-                                    "url": frame.url,
-                                    "privacy_shield": false
-                                }));
-                            }
-                        }
-                    });
-                }
-                Err(e) => {
-                    let r = room_arc.read().await;
-                    r.broadcast_json(&json!({
-                        "type": "toast",
-                        "level": "error",
-                        "message": e
-                    }));
-                }
-            }
+                    "message": "Use Screen Share to watch websites together with full audio and zero browser crashes."
+                }),
+            );
         }
 
-        "vbrowser_input" => {
-            let vb_opt = {
-                let mut r = room_arc.write().await;
-                let allowed = r.media.vbrowser_control == "shared" || r.is_mod_or_host(user_id);
-                if !allowed {
-                    None
-                } else {
-                    if let Some(en) = val.get("privacy_shield").and_then(|v| v.as_bool()) {
-                        if r.is_mod_or_host(user_id) {
-                            r.media.vbrowser_privacy_shield = en;
-                            r.broadcast_snapshot();
-                        }
-                    }
-                    r.vbrowser.clone()
-                }
-            };
-            if let Some(vb) = vb_opt {
-                if let Ok(input) = serde_json::from_value::<VBrowserInput>(val.get("input").cloned().unwrap_or(Value::Null)) {
-                    let _ = vb.send_input(input).await;
-                }
-            }
-        }
-
-        "vbrowser_stop" => {
-            let mut r = room_arc.write().await;
-            if let Some(vb) = r.vbrowser.take() {
-                tokio::spawn(async move { vb.stop().await });
-            }
-            r.media.active_app = "twin_play".to_string();
-            r.broadcast_snapshot();
-        }
-
-        // IPTV Channel List Import
-        "iptv_set_channels" => {
-            let mut r = room_arc.write().await;
-            if let Ok(channels) = serde_json::from_value::<Vec<IptvChannel>>(
-                val.get("channels").cloned().unwrap_or(json!([])),
-            ) {
-                r.media.iptv_channels = channels.into_iter().take(300).collect();
-                r.broadcast_snapshot();
-            }
-        }
-
-        // Collaborative Queue (YouTube / Web / Jukebox)
+        // Collaborative Up-Next Queue
         "queue_add" => {
             let title = val.get("title").and_then(|v| v.as_str()).unwrap_or("Untitled");
             let url = val.get("url").and_then(|v| v.as_str()).unwrap_or("");
-            let mtype = val.get("media_type").and_then(|v| v.as_str()).unwrap_or("web");
+            let mtype = val.get("media_type").and_then(|v| v.as_str()).unwrap_or("youtube");
             if !url.is_empty() {
                 let r = room_arc.read().await;
                 let added_by = r
@@ -2114,27 +2642,26 @@ async fn handle_client_event(
             }
         }
 
-        // "Take a Seat" / Leave Seat / Swap Seat / Mic & Cam State
+        // Theater Seat Selection / Step Away (slim delta < 200 bytes!)
         "seat_action" => {
             let mut r = room_arc.write().await;
             let action = val.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let mut updated_seat: Option<usize> = None;
+            let mut changed = false;
             match action {
                 "take" => {
                     if r.seats_locked && !r.is_mod_or_host(user_id) {
                         return false;
                     }
                     let requested = val.get("seat_index").and_then(|v| v.as_u64()).map(|n| n as usize);
-                    let taken_by_other = requested.map(|idx| {
-                        r.participants
-                            .values()
-                            .any(|p| p.user_id != user_id && p.seat_index == Some(idx))
-                    });
-                    let target_seat = match (requested, taken_by_other) {
-                        (Some(idx), Some(false)) if idx < r.seat_count => Some(idx),
+                    let target_seat = match requested {
+                        Some(idx) if r.seat_is_free(idx, user_id) => Some(idx),
                         _ => r.first_free_seat(),
                     };
                     if let Some(p) = r.participants.get_mut(user_id) {
                         p.seat_index = target_seat;
+                        updated_seat = target_seat;
+                        changed = true;
                     }
                 }
                 "leave" => {
@@ -2142,105 +2669,132 @@ async fn handle_client_event(
                         p.seat_index = None;
                         p.mic_muted = true;
                         p.cam_on = false;
+                        updated_seat = None;
+                        changed = true;
                     }
                 }
                 _ => {}
             }
-            r.broadcast_snapshot();
+            if changed {
+                let mut delta = serde_json::Map::new();
+                delta.insert("user_id".into(), json!(user_id));
+                delta.insert("seat_index".into(), json!(updated_seat));
+                if action == "leave" {
+                    delta.insert("mic_muted".into(), json!(true));
+                    delta.insert("cam_on".into(), json!(false));
+                }
+                r.broadcast_delta("seat_delta", delta);
+            }
         }
 
-        "media_presence" => {
-            let mut r = room_arc.write().await;
-            if let Some(p) = r.participants.get_mut(user_id) {
-                if let Some(v) = val.get("mic_muted").and_then(|v| v.as_bool()) {
-                    p.mic_muted = v;
-                }
-                if let Some(v) = val.get("cam_on").and_then(|v| v.as_bool()) {
-                    p.cam_on = v;
-                }
-                if let Some(v) = val.get("deafened").and_then(|v| v.as_bool()) {
-                    p.deafened = v;
-                }
-                if let Some(v) = val.get("screen_sharing").and_then(|v| v.as_bool()) {
-                    p.screen_sharing = v;
-                }
-                if let Some(v) = val.get("status_text").and_then(|v| v.as_str()) {
-                    p.status_text = v.chars().take(60).collect();
-                }
-                if let Some(v) = val.get("display_name").and_then(|v| v.as_str()) {
-                    if !v.trim().is_empty() {
-                        p.display_name = v.trim().chars().take(32).collect();
-                    }
-                }
-                if let Some(v) = val.get("avatar_color").and_then(|v| v.as_str()) {
-                    p.avatar_color = v.to_string();
-                }
-                if let Some(v) = val.get("avatar_data_url").and_then(|v| v.as_str()) {
-                    if v.is_empty() {
-                        p.avatar_data_url = None;
-                    } else if v.starts_with("data:image/") && v.len() <= 90_000 {
-                        p.avatar_data_url = Some(v.to_string());
-                    }
-                }
-                if let Some(v) = val.get("ready_for_countdown").and_then(|v| v.as_bool()) {
-                    p.ready_for_countdown = v;
-                }
-                // Persist profile automatically whenever a user updates their name, avatar, color, or status
-                let touched_profile = val.get("display_name").is_some()
-                    || val.get("avatar_color").is_some()
-                    || val.get("avatar_data_url").is_some()
-                    || val.get("status_text").is_some();
-                if touched_profile && !p.display_name.starts_with("Viewer ") {
-                    let now_ts = Utc::now().timestamp();
-                    let _ = state.hub.db.upsert_profile(&ProfileRecord {
-                        token: if is_local {
-                            "host_local".to_string()
-                        } else {
-                            p.user_id.clone()
-                        },
-                        user_id: p.user_id.clone(),
-                        display_name: p.display_name.clone(),
-                        avatar_color: p.avatar_color.clone(),
-                        avatar_data_url: p.avatar_data_url.clone(),
-                        status_text: p.status_text.clone(),
-                        created_at: now_ts,
-                        last_seen: now_ts,
-                    });
+        "dismiss_disconnected" => {
+            if let Some(target) = val.get("user_id").and_then(|v| v.as_str()) {
+                let mut r = room_arc.write().await;
+                if r.disconnected_peers.remove(target).is_some() {
+                    r.broadcast_snapshot();
                 }
             }
-            r.broadcast_snapshot();
         }
 
-        // Curtain-Up 3-2-1 Countdown & "Grabbing Popcorn" Break Timer
-        "start_countdown" => {
-            let mut r = room_arc.write().await;
-            let secs = val.get("seconds").and_then(|v| v.as_i64()).unwrap_or(3).clamp(3, 10);
-            r.countdown_ends_at_ms = Some(now_ms + secs * 1000);
-            r.broadcast_snapshot();
-        }
-
-        "start_break" => {
-            let mut r = room_arc.write().await;
-            let mins = val.get("minutes").and_then(|v| v.as_i64()).unwrap_or(3).clamp(1, 30);
-            let label = val
-                .get("label")
+        // Presence & Profile Updates (slim delta < 300 bytes; binary avatar cached off-band!)
+        "media_presence" => {
+            let incoming_avatar_url = val
+                .get("avatar_data_url")
                 .and_then(|v| v.as_str())
-                .unwrap_or("Popcorn & Snack Break")
-                .to_string();
-            let pos = r.media.computed_position(now_ms);
-            r.media.playing = false;
-            r.media.position_sec = pos;
-            r.media.state_updated_at_ms = now_ms;
-            r.break_ends_at_ms = Some(now_ms + mins * 60 * 1000);
-            r.break_label = Some(label);
-            r.broadcast_snapshot();
-        }
+                .map(|s| s.to_string());
+            let new_avatar_rev = match incoming_avatar_url.as_deref() {
+                Some("") => {
+                    avatar_cache().write().await.remove(user_id);
+                    Some(None)
+                }
+                Some(data) if data.starts_with("data:image/") && data.len() <= 120_000 => {
+                    Some(cache_avatar_from_data_url(user_id, data).await)
+                }
+                _ => None,
+            };
 
-        "cancel_break" => {
-            let mut r = room_arc.write().await;
-            r.break_ends_at_ms = None;
-            r.break_label = None;
-            r.broadcast_snapshot();
+            let mut db_profile_to_save: Option<ProfileRecord> = None;
+            {
+                let mut r = room_arc.write().await;
+                let mut delta = serde_json::Map::new();
+                delta.insert("user_id".into(), json!(user_id));
+
+                if let Some(p) = r.participants.get_mut(user_id) {
+                    if let Some(v) = val.get("mic_muted").and_then(|v| v.as_bool()) {
+                        p.mic_muted = v;
+                        delta.insert("mic_muted".into(), json!(v));
+                    }
+                    if let Some(v) = val.get("cam_on").and_then(|v| v.as_bool()) {
+                        p.cam_on = v;
+                        delta.insert("cam_on".into(), json!(v));
+                    }
+                    if let Some(v) = val.get("deafened").and_then(|v| v.as_bool()) {
+                        p.deafened = v;
+                        delta.insert("deafened".into(), json!(v));
+                    }
+                    if let Some(v) = val.get("screen_sharing").and_then(|v| v.as_bool()) {
+                        p.screen_sharing = v;
+                        delta.insert("screen_sharing".into(), json!(v));
+                    }
+                    if let Some(v) = val.get("status_text").and_then(|v| v.as_str()) {
+                        p.status_text = v.chars().take(60).collect();
+                        delta.insert("status_text".into(), json!(p.status_text));
+                    }
+                    if let Some(v) = val.get("display_name").and_then(|v| v.as_str()) {
+                        if !v.trim().is_empty() {
+                            p.display_name = v.trim().chars().take(32).collect();
+                            delta.insert("display_name".into(), json!(p.display_name));
+                        }
+                    }
+                    if let Some(v) = val.get("avatar_color").and_then(|v| v.as_str()) {
+                        p.avatar_color = v.to_string();
+                        delta.insert("avatar_color".into(), json!(p.avatar_color));
+                    }
+                    if let Some(rev_opt) = new_avatar_rev {
+                        p.avatar_rev = rev_opt.clone();
+                        delta.insert("avatar_rev".into(), json!(rev_opt));
+                    }
+
+                    let touched_profile = val.get("display_name").is_some()
+                        || val.get("avatar_color").is_some()
+                        || incoming_avatar_url.is_some()
+                        || val.get("status_text").is_some();
+                    if touched_profile && !p.display_name.starts_with("Viewer ") {
+                        let now_ts = Utc::now().timestamp();
+                        db_profile_to_save = Some(ProfileRecord {
+                            token: if is_local {
+                                "host_local".to_string()
+                            } else {
+                                p.user_id.clone()
+                            },
+                            user_id: p.user_id.clone(),
+                            display_name: p.display_name.clone(),
+                            avatar_color: p.avatar_color.clone(),
+                            avatar_data_url: incoming_avatar_url
+                                .filter(|s| s.starts_with("data:image/") && s.len() <= 120_000),
+                            status_text: p.status_text.clone(),
+                            created_at: now_ts,
+                            last_seen: now_ts,
+                        });
+                    }
+                }
+                if delta.len() > 1 {
+                    r.broadcast_delta("presence_delta", delta);
+                }
+            }
+
+            if let Some(mut rec) = db_profile_to_save {
+                let db = state.hub.db.clone();
+                let preserve_existing_avatar = val.get("avatar_data_url").is_none();
+                tokio::task::spawn_blocking(move || {
+                    if preserve_existing_avatar {
+                        if let Ok(Some(old)) = db.get_profile_by_user_id(&rec.user_id) {
+                            rec.avatar_data_url = old.avatar_data_url;
+                        }
+                    }
+                    let _ = db.upsert_profile(&rec);
+                });
+            }
         }
 
         "request_pause" => {
@@ -2253,11 +2807,28 @@ async fn handle_client_event(
             r.broadcast_json(&json!({
                 "type": "pause_requested",
                 "from": name,
-                "message": format!("{name} requested a quick pause!")
+                "message": format!("{name} asked for a quick pause!")
             }));
         }
 
-        // Rich Chat, Reactions, Soundboard & Polls
+        // Lightweight Typing Indicator (< 80 bytes, zero DB writes!)
+        "typing" => {
+            let is_typing = val.get("is_typing").and_then(|v| v.as_bool()).unwrap_or(false);
+            let r = room_arc.read().await;
+            if let Some(p) = r.participants.get(user_id) {
+                r.broadcast_except(
+                    user_id,
+                    &json!({
+                        "type": "peer_typing",
+                        "user_id": user_id,
+                        "display_name": p.display_name,
+                        "is_typing": is_typing
+                    }),
+                );
+            }
+        }
+
+        // Chat & Seat-Anchored Reactions
         "chat_send" => {
             let content = val
                 .get("content")
@@ -2289,232 +2860,35 @@ async fn handle_client_event(
 
         "reaction" => {
             let r = room_arc.read().await;
-            let emoji = val.get("emoji").and_then(|v| v.as_str()).unwrap_or("spark");
-            let name = r
+            let emoji = val.get("emoji").and_then(|v| v.as_str()).unwrap_or("✨");
+            let (name, seat_index) = r
                 .participants
                 .get(user_id)
-                .map(|p| p.display_name.clone())
+                .map(|p| (p.display_name.clone(), p.seat_index))
                 .unwrap_or_default();
             r.broadcast_json(&json!({
                 "type": "reaction",
+                "user_id": user_id,
+                "seat_index": seat_index,
                 "emoji": emoji,
                 "from": name
             }));
         }
 
-        "soundboard_play" => {
-            let r = room_arc.read().await;
-            let sound_id = val.get("sound_id").and_then(|v| v.as_str()).unwrap_or("applause");
-            let name = r
-                .participants
-                .get(user_id)
-                .map(|p| p.display_name.clone())
-                .unwrap_or_default();
-            r.broadcast_json(&json!({
-                "type": "soundboard_play",
-                "sound_id": sound_id,
-                "from": name,
-                "sender_id": user_id
-            }));
-        }
-
-        "poll_create" => {
-            let question = val.get("question").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let opts: Vec<String> = val
-                .get("options")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
-                        .filter(|s| !s.is_empty())
-                        .take(6)
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !question.is_empty() && opts.len() >= 2 {
-                let mut r = room_arc.write().await;
-                let creator = r
-                    .participants
-                    .get(user_id)
-                    .map(|p| p.display_name.clone())
-                    .unwrap_or_else(|| "Host".to_string());
-                r.active_poll = Some(RoomPoll {
-                    id: Uuid::new_v4().simple().to_string(),
-                    question: question.to_string(),
-                    created_by: creator,
-                    options: opts
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, label)| PollOption {
-                            id: i,
-                            label,
-                            votes: Vec::new(),
-                        })
-                        .collect(),
-                    closed: false,
-                });
-                r.broadcast_snapshot();
-            }
-        }
-
-        "poll_vote" => {
-            let opt_id = val.get("option_id").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let mut r = room_arc.write().await;
-            if let Some(ref mut poll) = r.active_poll {
-                if !poll.closed {
-                    for o in &mut poll.options {
-                        o.votes.retain(|u| u != user_id);
-                    }
-                    if let Some(target) = poll.options.get_mut(opt_id) {
-                        target.votes.push(user_id.to_string());
-                    }
-                }
-            }
-            r.broadcast_snapshot();
-        }
-
-        "poll_close" => {
-            let mut r = room_arc.write().await;
-            r.active_poll = None;
-            r.broadcast_snapshot();
-        }
-
-        // Whiteboard, Pause-Frame Telestrator & Laser Pointer
-        "whiteboard_stroke" => {
-            if let Ok(stroke) = serde_json::from_value::<WhiteboardStroke>(
-                val.get("stroke").cloned().unwrap_or(Value::Null),
-            ) {
-                let mut r = room_arc.write().await;
-                RoomHub::append_stroke_bounded(&mut r, stroke.clone());
-                r.broadcast_except(
-                    user_id,
-                    &json!({
-                        "type": "whiteboard_stroke",
-                        "stroke": stroke
-                    }),
-                );
-            }
-        }
-
-        "whiteboard_clear" => {
-            let overlay_only = val.get("overlay_only").and_then(|v| v.as_bool()).unwrap_or(false);
-            let mut r = room_arc.write().await;
-            if overlay_only {
-                r.whiteboard_strokes.retain(|s| !s.overlay);
-            } else {
-                r.whiteboard_strokes.clear();
-            }
-            r.broadcast_snapshot();
-        }
-
-        "laser_pointer" => {
-            let r = room_arc.read().await;
-            let name = r
-                .participants
-                .get(user_id)
-                .map(|p| p.display_name.clone())
-                .unwrap_or_default();
-            let color = r
-                .participants
-                .get(user_id)
-                .map(|p| p.avatar_color.clone())
-                .unwrap_or_else(|| "#E5A93C".to_string());
-            r.broadcast_except(
-                user_id,
-                &json!({
-                    "type": "laser_pointer",
-                    "user_id": user_id,
-                    "name": name,
-                    "color": color,
-                    "x": val.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                    "y": val.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                    "active": val.get("active").and_then(|v| v.as_bool()).unwrap_or(false)
-                }),
-            );
-        }
-
-        // Coworking Pomodoro, Shared Watchlist & File Presenter
-        "pomodoro_update" => {
-            let mut r = room_arc.write().await;
-            let action = val.get("action").and_then(|v| v.as_str()).unwrap_or("start");
-            let mins = val.get("minutes").and_then(|v| v.as_u64()).unwrap_or(25).clamp(1, 90);
-            let phase = val.get("phase").and_then(|v| v.as_str()).unwrap_or("focus");
-            match action {
-                "start" => {
-                    r.pomodoro.running = true;
-                    r.pomodoro.phase = phase.to_string();
-                    r.pomodoro.duration_sec = mins * 60;
-                    r.pomodoro.remaining_sec = mins * 60;
-                    r.pomodoro.ends_at_ms = now_ms + (mins * 60 * 1000) as i64;
-                }
-                "pause" => {
-                    let rem = ((r.pomodoro.ends_at_ms - now_ms).max(0) / 1000) as u64;
-                    r.pomodoro.running = false;
-                    r.pomodoro.remaining_sec = rem;
-                }
-                "reset" => {
-                    r.pomodoro.running = false;
-                    r.pomodoro.duration_sec = mins * 60;
-                    r.pomodoro.remaining_sec = mins * 60;
-                    r.pomodoro.ends_at_ms = 0;
-                }
-                _ => {}
-            }
-            r.broadcast_snapshot();
-        }
-
-        "watchlist_update" => {
-            if let Some(md) = val.get("markdown").and_then(|v| v.as_str()) {
-                let mut r = room_arc.write().await;
-                r.watchlist_md = md.chars().take(12_000).collect();
-                if r.persistent {
-                    let _ = state.hub.db.update_room_watchlist(slug, &r.watchlist_md);
-                }
-                r.broadcast_except(
-                    user_id,
-                    &json!({
-                        "type": "watchlist_updated",
-                        "markdown": r.watchlist_md
-                    }),
-                );
-            }
-        }
-
-        "presenter_update" => {
-            let mut r = room_arc.write().await;
-            if let Some(fid) = val.get("file_id").and_then(|v| v.as_str()) {
-                r.media.presenter_file_id = Some(fid.to_string());
-                r.media.active_app = "file_presenter".to_string();
-            }
-            if let Some(page) = val.get("page").and_then(|v| v.as_u64()) {
-                r.media.presenter_page = page.max(1) as usize;
-            }
-            r.broadcast_snapshot();
-        }
-
-        // Room Settings, Virtual Environments & Moderation Suite
+        // Room Settings & Exact Seat Count (1..=20 with shrink compaction!)
         "room_settings" => {
             let mut r = room_arc.write().await;
             if !r.is_mod_or_host(user_id) && !is_local {
                 return false;
             }
             if let Some(env) = val.get("environment").and_then(|v| v.as_str()) {
-                r.environment = env.to_string();
-            }
-            if let Some(bg) = val.get("custom_backdrop") {
-                r.custom_backdrop = bg
-                    .as_str()
-                    .filter(|s| !s.is_empty() && s.len() < 400_000)
-                    .map(|s| s.to_string());
+                r.environment = normalize_environment(env);
             }
             if let Some(mode) = val.get("control_mode").and_then(|v| v.as_str()) {
                 r.control_mode = mode.to_string();
             }
-            if let Some(vb_ctrl) = val.get("vbrowser_control").and_then(|v| v.as_str()) {
-                r.media.vbrowser_control = vb_ctrl.to_string();
-            }
             if let Some(seats) = val.get("seat_count").and_then(|v| v.as_u64()) {
-                r.seat_count = (seats as usize).clamp(2, 16);
+                r.set_seat_count(seats as usize);
             }
             if let Some(locked) = val.get("seats_locked").and_then(|v| v.as_bool()) {
                 r.seats_locked = locked;
@@ -2583,7 +2957,7 @@ async fn handle_client_event(
                     if let Some(p) = r.participants.get_mut(target) {
                         p.mic_muted = true;
                     }
-                    r.send_to_user(target, &json!({ "type": "force_muted" }));
+                    r.send_to_user_priority(target, &json!({ "type": "force_muted" }), true);
                 }
                 "unseat" => {
                     if let Some(p) = r.participants.get_mut(target) {
@@ -2593,9 +2967,10 @@ async fn handle_client_event(
                     }
                 }
                 "kick" => {
-                    r.send_to_user(
+                    r.send_to_user_priority(
                         target,
                         &json!({ "type": "kicked", "message": "You were removed from the room by a moderator." }),
+                        true,
                     );
                     r.participants.remove(target);
                 }
@@ -2605,9 +2980,10 @@ async fn handle_client_event(
                         .hub
                         .db
                         .ban_user(&r.id, target, target_ip.as_deref(), "Moderator ban");
-                    r.send_to_user(
+                    r.send_to_user_priority(
                         target,
                         &json!({ "type": "kicked", "message": "You were banned from this room." }),
+                        true,
                     );
                     r.participants.remove(target);
                 }
@@ -2618,17 +2994,19 @@ async fn handle_client_event(
                 "approve_knock" => {
                     if let Some(k) = r.pending_knocks.remove(target) {
                         r.approved_users.insert(k.user_id.clone());
-                        r.send_to_user(
+                        r.send_to_user_priority(
                             &k.user_id,
                             &json!({ "type": "knock_approved", "message": "Host let you in! Joining…" }),
+                            true,
                         );
                     }
                 }
                 "deny_knock" => {
                     if let Some(k) = r.pending_knocks.remove(target) {
-                        r.send_to_user(
+                        r.send_to_user_priority(
                             &k.user_id,
                             &json!({ "type": "knock_denied", "message": "Host declined the knock request." }),
+                            true,
                         );
                     }
                 }
@@ -2637,17 +3015,18 @@ async fn handle_client_event(
             r.broadcast_snapshot();
         }
 
-        // Direct WebRTC Mesh Signaling (Voice, Cam, 4K60 Screen Share & P2P Sync DataChannel)
+        // Direct WebRTC Mesh Signaling (Voice, Cam, Screen Share with semantic track_meta & P2P Backup)
         "webrtc_signal" => {
             if let Some(target) = val.get("target_user_id").and_then(|v| v.as_str()) {
                 let r = room_arc.read().await;
-                r.send_to_user(
+                r.send_to_user_priority(
                     target,
                     &json!({
                         "type": "webrtc_signal",
                         "from_user_id": user_id,
                         "signal": val.get("signal").cloned().unwrap_or(Value::Null)
                     }),
+                    true,
                 );
             }
         }
@@ -2663,7 +3042,6 @@ async fn static_handler(uri: Uri, headers: HeaderMap) -> Response {
     let path = if raw_path.is_empty() { "index.html" } else { raw_path };
 
     let asset = WebAssets::get(path).or_else(|| {
-        // SPA client-side routing fallback (e.g., /r/screening, /lobby)
         if !path.contains('.') {
             WebAssets::get("index.html")
         } else {
@@ -2701,7 +3079,8 @@ async fn static_handler(uri: Uri, headers: HeaderMap) -> Response {
                 use flate2::write::GzEncoder;
                 use flate2::Compression;
                 use std::io::Write;
-                let mut enc = GzEncoder::new(Vec::with_capacity(raw_bytes.len() / 3), Compression::fast());
+                let mut enc =
+                    GzEncoder::new(Vec::with_capacity(raw_bytes.len() / 3), Compression::fast());
                 if enc.write_all(&raw_bytes).is_ok() {
                     if let Ok(gz) = enc.finish() {
                         return Response::builder()
@@ -2711,7 +3090,10 @@ async fn static_handler(uri: Uri, headers: HeaderMap) -> Response {
                             .header(header::VARY, "Accept-Encoding")
                             .header(header::CACHE_CONTROL, cache)
                             .header("X-Content-Type-Options", HeaderValue::from_static("nosniff"))
-                            .header("Referrer-Policy", HeaderValue::from_static("strict-origin-when-cross-origin"))
+                            .header(
+                                "Referrer-Policy",
+                                HeaderValue::from_static("strict-origin-when-cross-origin"),
+                            )
                             .body(axum::body::Body::from(gz))
                             .unwrap();
                     }
@@ -2723,7 +3105,10 @@ async fn static_handler(uri: Uri, headers: HeaderMap) -> Response {
                 .header(header::CONTENT_TYPE, mime.as_ref())
                 .header(header::CACHE_CONTROL, cache)
                 .header("X-Content-Type-Options", HeaderValue::from_static("nosniff"))
-                .header("Referrer-Policy", HeaderValue::from_static("strict-origin-when-cross-origin"))
+                .header(
+                    "Referrer-Policy",
+                    HeaderValue::from_static("strict-origin-when-cross-origin"),
+                )
                 .body(axum::body::Body::from(raw_bytes))
                 .unwrap()
         }

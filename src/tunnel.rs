@@ -2,6 +2,7 @@ use crate::config::{bin_dir, ShareMode};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -36,6 +37,7 @@ pub struct TunnelSupervisor {
     control_tx: broadcast::Sender<TunnelCommand>,
     child_pid: Arc<Mutex<Option<u32>>>,
     running: Arc<Mutex<bool>>,
+    remote_viewers: Arc<AtomicUsize>,
 }
 
 #[derive(Debug, Clone)]
@@ -57,7 +59,14 @@ impl TunnelSupervisor {
             control_tx,
             child_pid: Arc::new(Mutex::new(None)),
             running: Arc::new(Mutex::new(false)),
+            remote_viewers: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    /// Updates count of actively connected REMOTE (non-local) viewers so slow-internet
+    /// health probes never kill a live tunnel while remote partners are watching!
+    pub fn set_remote_viewers(&self, count: usize) {
+        self.remote_viewers.store(count, Ordering::Relaxed);
     }
 
     pub fn current_status(&self) -> TunnelStatus {
@@ -372,12 +381,14 @@ impl TunnelSupervisor {
                     }
                 }
                 _ = health_tick.tick(), if discovered_url.is_some() => {
-                    if let Some(ref url) = discovered_url {
+                    if self.remote_viewers.load(Ordering::Relaxed) > 0 {
+                        consecutive_probe_fails = 0;
+                    } else if let Some(ref url) = discovered_url {
                         if probe_tunnel_health(url).await {
                             consecutive_probe_fails = 0;
                         } else {
                             consecutive_probe_fails += 1;
-                            if consecutive_probe_fails >= 4 {
+                            if consecutive_probe_fails >= 6 {
                                 let _ = child.kill().await;
                                 return MonitorOutcome::Disconnected("Internet link became unreachable; refreshing".to_string());
                             }
@@ -459,11 +470,13 @@ impl TunnelSupervisor {
         };
         let mut edge_registered = false;
         let mut marked_ready = false;
+        let mut dns_verify_started = false;
         let mut saw_429 = false;
         let mut consecutive_probe_fails: u32 = 0;
         let started_at = Instant::now();
         let mut health_tick = tokio::time::interval(Duration::from_secs(45));
         health_tick.tick().await;
+        let (dns_done_tx, mut dns_done_rx) = tokio::sync::mpsc::channel::<(String, bool)>(1);
 
         loop {
             tokio::select! {
@@ -478,6 +491,17 @@ impl TunnelSupervisor {
                             return MonitorOutcome::ManualRotate;
                         }
                         _ => {}
+                    }
+                }
+                Some((verified_url, dns_ok)) = dns_done_rx.recv() => {
+                    if !marked_ready {
+                        if dns_ok || !named_token.trim().is_empty() {
+                            marked_ready = true;
+                            self.emit(TunnelStatus::Ready { url: verified_url, restarts });
+                        } else {
+                            let _ = child.kill().await;
+                            return MonitorOutcome::CloudflareRateLimited;
+                        }
                     }
                 }
                 maybe_line = line_rx.recv() => {
@@ -495,20 +519,16 @@ impl TunnelSupervisor {
                             if line.contains("Registered tunnel connection") || line.contains("Connection registered") {
                                 edge_registered = true;
                             }
-                            if !marked_ready && edge_registered {
+                            if !marked_ready && !dns_verify_started && edge_registered {
                                 if let Some(ref url) = discovered_url {
+                                    dns_verify_started = true;
                                     self.emit(TunnelStatus::VerifyingDns { url: url.clone() });
-                                    if verify_dns_propagated(url).await {
-                                        marked_ready = true;
-                                        self.emit(TunnelStatus::Ready { url: url.clone(), restarts });
-                                    } else if named_token.trim().is_empty() {
-                                        // DNS failed to propagate on Cloudflare Quick Tunnel — fail over to instant backup!
-                                        let _ = child.kill().await;
-                                        return MonitorOutcome::CloudflareRateLimited;
-                                    } else {
-                                        marked_ready = true;
-                                        self.emit(TunnelStatus::Ready { url: url.clone(), restarts });
-                                    }
+                                    let dns_url = url.clone();
+                                    let tx = dns_done_tx.clone();
+                                    tokio::spawn(async move {
+                                        let ok = verify_dns_propagated(&dns_url).await;
+                                        let _ = tx.send((dns_url, ok)).await;
+                                    });
                                 }
                             }
                         }
@@ -522,18 +542,21 @@ impl TunnelSupervisor {
                     }
                 }
                 _ = health_tick.tick() => {
-                    if !marked_ready && started_at.elapsed() > Duration::from_secs(30) {
+                    if !marked_ready && started_at.elapsed() > Duration::from_secs(55) {
                         let _ = child.kill().await;
                         return MonitorOutcome::CloudflareRateLimited;
                     } else if marked_ready {
-                        // Gentle reachability check: NEVER kill a working tunnel on a single brief ISP/hairpin hiccup!
-                        // Require 4 consecutive failed probes (~3 minutes down) before rotating automatically.
-                        if let Some(ref url) = discovered_url {
+                        // Never kill/rotate a working tunnel while REMOTE viewers are actively connected!
+                        if self.remote_viewers.load(Ordering::Relaxed) > 0 {
+                            consecutive_probe_fails = 0;
+                        } else if let Some(ref url) = discovered_url {
+                            // Gentle reachability check for slow/high-RTT links:
+                            // Require 6 consecutive failed 12s probes before rotating automatically.
                             if probe_tunnel_health(url).await {
                                 consecutive_probe_fails = 0;
                             } else {
                                 consecutive_probe_fails += 1;
-                                if consecutive_probe_fails >= 4 {
+                                if consecutive_probe_fails >= 6 {
                                     let _ = child.kill().await;
                                     return MonitorOutcome::Disconnected("Internet link became unreachable; creating a fresh link".to_string());
                                 }
@@ -766,7 +789,8 @@ async fn verify_dns_propagated(url: &str) -> bool {
     }
 
     let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(4))
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(10))
         .build()
     {
         Ok(c) => c,
@@ -807,7 +831,8 @@ async fn verify_dns_propagated(url: &str) -> bool {
 
 async fn probe_tunnel_health(url: &str) -> bool {
     let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(6))
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(12))
         .build()
     {
         Ok(c) => c,
@@ -820,7 +845,7 @@ async fn probe_tunnel_health(url: &str) -> bool {
                 return true;
             }
         }
-        sleep(Duration::from_secs(2)).await;
+        sleep(Duration::from_secs(3)).await;
     }
     false
 }

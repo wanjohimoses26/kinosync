@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use crate::config::data_dir;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};

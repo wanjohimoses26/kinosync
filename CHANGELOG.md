@@ -1,34 +1,18 @@
 # Changelog
 
-All notable changes to KinoSync are documented here. Notes for the next release go under `## [Unreleased]
-
-## [1.1.2] - 2026-12-19
-
-### Automatic Restricted YouTube Unlock, Draggable Mobile Split Handle & Custom Cinema App Icon
-- **Fixed Restricted YouTube Video Errors (Error 101 / 150 / 152 / 153):** Whenever a YouTube video (such as official Vevo music videos or studio trailers) blocks standard embedding, KinoSync now automatically resolves and streams it through a built-in byte-range synced video proxy (`/api/youtube/resolve` & `/api/youtube/stream/{id}`) — auto-provisioning standalone `yt-dlp` on first use if needed so restricted videos play seamlessly in sync for both host and remote guests with zero error popups.
-- **Draggable Adjustable Split on Mobile & Portrait Tablets:** Added a touch-friendly drag divider bar between the video stage and chat/sidebar so mobile viewers can freely slide YouTube and movies from `28%` up to `86%` screen height (saved automatically), plus 1-tap **Bigger Video / 50/50** and **Full** (100% full-height video) buttons. Also fixed closing the sidebar on mobile so the stage expands to `100%` height instead of staying stuck at half-screen.
-- **Custom KinoSync Cinema App Icon (No More Gear Icon):** Added crisp supersampled PNG + SVG KinoSync cinema icons (`128px`, `192px`, `256px`, `512px`) to `manifest.json`, `index.html`, and Linux desktop launchers (`hicolor` PNG/SVG + `pixmaps` + absolute `Icon=` path + matching `StartupWMClass=KinoSyncRoom` + icon cache refresh).
-
-## [1.1.1] - 2026-12-19
-
-### Fixed YouTube & Embeds on PCs, Realistic Theater Applause & Remembered Profiles Across Rejoins
-- **Fixed YouTube (Error 153) & Embedded Players on PCs:** Changed the built-in server's `Referrer-Policy` from `no-referrer` to `strict-origin-when-cross-origin`, added the matching `<meta name="referrer">` tag, and switched YouTube playback to a direct referrer-safe `<iframe>` bound to the YouTube IFrame API (fixing YouTube, Vimeo, Twitch, Dailymotion, and SoundCloud embeds on PCs). Added smart `onError` recovery with a 1-click **Watch in Shared Browser** button whenever a video's uploader disables embedding.
-- **Realistic Theater Crowd Applause & Upgraded Sound Effects:** Replaced the robotic white-noise clap loop with a pre-rendered stereo cinema audience applause engine (24 distinct clappers with 4-tap micro-slap palm transients, per-person palm-cavity formants, stereo seating spread, and warm theater room convolution reverb), plus upgraded **Dramatic Gasp**, **Popcorn Pop**, and **Door Knock**.
-- **Remembered Profiles Forever (Even Across Changing Tunnel Links & Browsers):** Profiles (nickname, custom photo/avatar, ring color, status) are now saved automatically to the host's SQLite database (`POST /api/profile` & WebSocket presence). Returning host sessions auto-restore silently even in a different browser, and friends rejoining on a brand-new tunnel URL get a 1-tap **"Welcome back! Tap your saved profile to restore"** bar so they never have to re-enter their name or re-upload their photo.
-- **Desktop App Window Safety:** Ensured the desktop app window launcher only picks a full graphical browser (never a downloaded headless-shell binary).
-
-## [1.1.0] - 2026-12-18
-
-### Real Soundboard Audio, Custom Avatars, Live Wi-Fi Signal Bars, Reliable Rooms & Universal Built-In Browser
-- **Real Working Soundboard & Ambience Audio:** Rebuilt the audio engine to unlock automatically on first interaction and await `AudioContext.resume()` before synthesizing sound — added 8 punchy, audible sound effects (*Applause*, *Ba-Dum-Tss*, *Cinema Horn*, *Airhorn*, *Popcorn Pop*, *Dramatic Gasp*, *Curtain Chime*, *Door Knock*) with instant tactile click feedback and louder ambient soundscapes (*Window Rain*, *Warm Fireplace*, *35mm Projector*, *Coffee Shop*) plus 1-click **Mute All**.
-- **Custom Profile Pictures + 10 Built-In Illustrated Avatars:** Upload any photo from your device (auto-cropped & compressed for instant sync) or pick from 10 crisp built-in avatars (*Cinema Cat*, *Astro*, *Retro Bot*, *Kitsune*, *Vinyl DJ*, *Cozy Panda*, *Night Owl*, *Popcorn*, *Cozy Ghost*, *Midnight Wolf*) + ring accent colors — displayed everywhere across Lobby, Top Bar, Seats, Chat, People list, and Video Hangout Grid.
-- **Live Watchmate Online/Disconnected Status & 4-Bar Wi-Fi Signal Strength:** Every watchmate now displays live online/offline status plus a real-time 4-bar rising signal strength meter updated every 5 seconds (`<75ms` 4 green bars, `75–165ms` 3 green, `165–320ms` 2 amber, `>320ms` 1 red, offline slashed). Recently disconnected watchmates stay visible with a clear `"Disconnected Xs ago"` indicator and trigger a `"Back online!"` notification when they reconnect.
-- **Unmistakable Disconnection & Reconnecting Banner:** Whenever a connection drops, a clear top banner explains what is happening with live retry attempt count and a 1-click **Reconnect Now** button (and shows when direct backup sync is active).
-- **Reliable Saved Rooms + Delete / Forget:** Every created or visited room is now saved persistently so rooms never vanish across restarts. Hosts can delete any custom room cleanly (`DELETE /api/rooms/{slug}`), and guests can revisit or **Forget** recently joined rooms from the Lobby.
-- **100% Plug-and-Play (Zero Chrome/Chromium Dependency or Jargon):** **Browse Websites Together** is always enabled and automatically downloads a compact portable browser runtime on first use if no system browser is found — with zero technical jargon anywhere in the UI.`; `./release.sh` moves them under the new version.
+All notable changes to KinoSync are documented here. Notes for the next release go under `## [Unreleased]`; `./release.sh` moves them under the new version.
 A line `min_version: X.Y.Z` or `critical: true` inside a release's notes makes the app show a stronger update prompt (those lines are hidden from users).
 
 ## [Unreleased]
+
+## [2.0.0] - 2026-12-31
+
+### Cinema Overhaul: Ultra-Slow Internet Sync, Hybrid Cloud/Local Playback, YouTube Resolution Picker & Custom Theater Seats
+- **Focused, Modern Cinema UI (Zero Broken Clutter):** Rebuilt the interface in a warm editorial cinema theme with native `<dialog>` modals, clean mobile layout, and a streamlined 3-activity core (**Movie**, **YouTube**, **Screen**) plus 3-tab sidebar (**Chat**, **Queue**, **People**). Removed broken/cluttered extras (Virtual Browser, IPTV, Jukebox, Whiteboard, Pomodoro, Soundboard, Polls) to eliminate browser crashes and memory spikes.
+- **Hybrid Twin-Play (Local Offline File + Cloud/Direct Link + Download):** Watch together even when one friend has a local file on ultra-slow internet (`0 KB/s` video data) while another streams a direct or cloud link (automatic Dropbox & Google Drive link support through an SSRF-hardened proxy with HLS `.m3u8` rewriting) or streams/downloads the host's copy with an adaptive `480p Saver` tier and zero-RAM OPFS background download + seamless local hot-swap.
+- **YouTube Overhaul with Per-Viewer Resolution Picker:** Fixed YouTube loading/reloading bugs with a zero-reload `YT.Player` mount, added a per-viewer **Resolution Picker (`Auto / 240p / 360p / 480p / 720p / 1080p`)** powered by zero-transcode FFmpeg DASH copy-muxing and automatic `yt-dlp` search fallback, and added instant slow-internet search & category-tab feedback (request cancellation, progress bar, spinning indicators, and shimmer loading cards).
+- **No More Silent Disconnects & Ultra-Slow Sync:** Shrunk WebSocket room snapshots to `< 4 KB` (binary cached avatars & HTTP subtitles), added slim delta updates, client/server ping-pong watchdogs, non-blocking write timeouts, generation-safe reconnects, non-dimming disconnect/partner-disconnect banners with `Resume Anyway`, hardened Buffer-Hold (`Waiting for [Name] to buffer…`), and remote-viewer-aware tunnel health monitoring.
+- **Exact Custom Seats (`1–20`), Real Theater Scenes, Typing Indicator & Fullscreen Chat Pops:** Pick any exact number of seats (`1–20`) when creating or editing a room or inline from the seat dock, removed the awkward `"Stand"` button (sit naturally, click your seat to step away), added 3 visual Theater Scenes (**Velvet Cinema**, **Midnight Lounge**, **Pure Dark**), amber ghost seats for disconnected watchmates, live chat typing indicators, and floating message pop-ups inside fullscreen mode.
 
 ## [1.1.2] - 2026-12-19
 
